@@ -1,11 +1,8 @@
 import express from "express";
 import CreditCode from "../models/creditCode.js";
 import User from "../models/user.js";
-import Users from "../models/Users.js";
-const router = express.Router();
 
-/* === User Model Selection === */
-const UserModel = (Users && Users.modelName === "Users") ? Users : User;
+const router = express.Router();
 
 /* === NO ADMIN AUTH on these endpoints! === */
 
@@ -37,7 +34,7 @@ router.post("/admin-redeem", async (req, res) => {
       return res.status(400).json({ message: "identifier and code required." });
 
     // Find user by email or username (case-insensitive)
-    const user = await UserModel.findOne({
+    const user = await User.findOne({
       $or: [
         { email: identifier.toLowerCase() },
         { username: identifier }
@@ -113,7 +110,7 @@ router.post("/redeem-credit", studentAuth, async (req, res) => {
     const { code } = req.body;
     if (!code || typeof code !== "string" || code.length !== 12)
       return res.status(400).json({ message: "Invalid code." });
-    const user = await UserModel.findById(req.user.id);
+    const user = await User.findById(req.user.id);
     if (!user) return res.status(401).json({ message: "Student not found." });
 
     const credit = await CreditCode.findOne({ code: code.toUpperCase() });
