@@ -274,6 +274,7 @@ import assignmentsRouter from './routes/assignments.js';
 import resourcesGridFSRoutes from "./routes/resources-gridfs.js";
 import discussionsRouter from "./routes/discussions.js";
 import letRoutes from "./routes/let.js";
+import walletRoutes from "./routes/wallet.js";
 import lecturerDashboardRoutes from "./routes/lecturerDashboard.js";
 import aiMaterialRoutes from "./routes/aiMaterial.js";
 import theoryAnswersRoutes from "./routes/theoryAnswers.js";
@@ -391,7 +392,12 @@ const corsOptions = {
 app.use(cors(corsOptions));
 app.options("*", cors(corsOptions)); 
 // Increase limits for JSON and urlencoded bodies
-app.use(express.json({ limit: '20mb' }));
+app.use(express.json({
+  limit: "20mb",
+  verify: (req, res, buf) => {
+    req.rawBody = Buffer.from(buf);
+  }
+}));
 app.use(express.urlencoded({ limit: '20mb', extended: true }));
 
 app.use(cors({
@@ -3647,6 +3653,7 @@ app.use("/api/subcourses", subcoursesRouter); // new subcourses endpoints
 app.use("/api/publishers", publishersRouter);
 app.use("/api/schools", schoolRegistrationRoutes);
 app.use('/api', assignmentsRouter);
+app.use("/api/wallet", walletRoutes);
 app.use("/api/rccg/users", rccgUsersRouter);
 app.use("/api/admin", adminPostsRoutes);    // For /api/admin/allposts
 app.use("/api/myposts", myPostsRoutes); // For /api/blogger-dashboard/myposts
