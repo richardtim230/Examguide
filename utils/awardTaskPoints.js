@@ -1,4 +1,6 @@
 import User from "../models/User.js";
+import { randomUUID } from "crypto";
+import { creditEarnedCash, TASK_POINT_VALUE_NAIRA } from "../routes/wallet.js";
 
 export const awardTaskPoints = async (user, points, opts = {}) => {
     console.log("awardTaskPoints called");
@@ -22,7 +24,7 @@ export const awardTaskPoints = async (user, points, opts = {}) => {
         rewardHistory: Array.isArray(userDoc.rewardHistory) ? userDoc.rewardHistory.length : typeof userDoc.rewardHistory
     });
 
-    const p = Number(points) || 0;
+    const p = Math.max(0, Number(points) || 0);
 
     if (!Array.isArray(userDoc.rewardHistory)) {
         const old = userDoc.rewardHistory || {};
@@ -125,6 +127,28 @@ export const awardTaskPoints = async (user, points, opts = {}) => {
     });
 
     userDoc.markModified("rewardHistory");
+
+    // Only the task/reward points added to User.points become withdrawable.
+    // The separate creditPoints half remains platform-use-only.
+    if (pointsHalf > 0 && TASK_POINT_VALUE_NAIRA > 0) {
+        const cashAmount = Math.round(pointsHalf * TASK_POINT_VALUE_NAIRA * 100) / 100;
+        const stableKey = opts.key || opts.referenceId || randomUUID();
+        const earningReference = `TASK-POINTS-${String(userDoc._id)}-${String(stableKey)}`;
+
+        await creditEarnedCash(
+            userDoc._id,
+            cashAmount,
+            opts.title ? `Task reward: ${opts.title}` : "Approved task-point reward",
+            earningReference,
+            {
+                source: "task_points",
+                taskPoints: pointsHalf,
+                pointValueNaira: TASK_POINT_VALUE_NAIRA,
+                rewardKey: opts.key || null,
+                rewardType: opts.type || "task"
+            }
+        );
+    }
 
     console.log("Saving user...");
     await userDoc.save();
