@@ -39,6 +39,7 @@ const PAYSTACK_BASE = "https://api.paystack.co";
 const MIN_FUNDING = Number(process.env.WALLET_MIN_FUNDING_NAIRA || 100);
 const MAX_FUNDING = Number(process.env.WALLET_MAX_FUNDING_NAIRA || 5000000);
 const POINT_RATE = Number(process.env.WALLET_POINT_RATE || 1);
+export const TASK_POINT_VALUE_NAIRA = Number(process.env.TASK_POINT_VALUE_NAIRA || 0.5);
 const MIN_WITHDRAWAL = Number(process.env.WALLET_MIN_WITHDRAWAL_NAIRA || 500);
 const DVA_LOCK_MS = 3 * 60 * 1000;
 
@@ -49,6 +50,8 @@ const walletSchema = new mongoose.Schema({
   balance: { type: Number, default: 0, min: 0 },
   // Cash earned from approved platform activities. Withdrawable.
   earnedCashBalance: { type: Number, default: 0, min: 0 },
+  // One-time marker preventing legacy task points from being converted twice.
+  legacyTaskPointsMigratedAt: { type: Date, default: null },
   totalFunded: { type: Number, default: 0, min: 0 },
   totalEarned: { type: Number, default: 0, min: 0 },
   totalSpentOnPoints: { type: Number, default: 0, min: 0 },
@@ -276,15 +279,74 @@ async function completeFunding(reference) {
   }
 }
 
+
+/**
+ * One-time migration for task points awarded before task-point cash conversion
+ * was connected. User.points is the existing task/reward-points balance.
+ * The migration is recorded in the wallet ledger and protected by a stable
+ * reference plus a wallet marker, so page refreshes cannot credit it twice.
+ */
+async function migrateLegacyTaskPointsToCash(userId, taskPoints) {
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      const wallet = await getWallet(userId, session);
+      if (wallet.legacyTaskPointsMigratedAt) {
+        result = wallet;
+        return;
+      }
+
+      const reference = `LEGACY-TASK-POINTS-${String(userId)}`;
+      const existing = await WalletTransaction.findOne({ reference }).session(session);
+
+      if (!existing) {
+        const points = Math.max(0, Number(taskPoints) || 0);
+        const amount = naira(points * TASK_POINT_VALUE_NAIRA);
+
+        if (amount > 0) {
+          wallet.earnedCashBalance = naira(wallet.earnedCashBalance + amount);
+          wallet.totalEarned = naira(wallet.totalEarned + amount);
+
+          await WalletTransaction.create([{
+            user: userId,
+            wallet: wallet._id,
+            type: "earned_cash_credit",
+            direction: "credit",
+            amount,
+            status: "successful",
+            reference,
+            balanceType: "earned_cash",
+            description: "Conversion of existing approved task points",
+            completedAt: new Date(),
+            metadata: {
+              source: "legacy_task_points_migration",
+              taskPoints: points,
+              pointValueNaira: TASK_POINT_VALUE_NAIRA
+            }
+          }], { session });
+        }
+      }
+
+      wallet.legacyTaskPointsMigratedAt = new Date();
+      await wallet.save({ session });
+      result = wallet;
+    });
+    return result;
+  } finally {
+    await session.endSession();
+  }
+}
+
 // GET /api/wallet — current balances and summary.
 router.get("/", authMiddleware, async (req, res) => {
   try {
     const userId = getUserId(req);
-    const [wallet, user] = await Promise.all([
-      getWallet(userId),
-      User.findById(userId).select("creditPoints fullname username email")
-    ]);
+    const user = await User.findById(userId).select("creditPoints points fullname username email");
     if (!user) return res.status(404).json({ message: "User not found." });
+
+    let wallet = await getWallet(userId);
+    wallet = await migrateLegacyTaskPointsToCash(userId, Number(user.points || 0));
 
     res.json({
       success: true,
@@ -293,6 +355,8 @@ router.get("/", authMiddleware, async (req, res) => {
         personalWalletBalance: wallet.balance,
         earnedCashBalance: wallet.earnedCashBalance,
         withdrawableBalance: wallet.earnedCashBalance,
+        taskPoints: Number(user.points || 0),
+        pointsRate: TASK_POINT_VALUE_NAIRA,
         creditPoints: Number(user.creditPoints || 0),
         currency: wallet.currency,
         totalFunded: wallet.totalFunded,
