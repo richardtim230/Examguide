@@ -139,8 +139,26 @@ function normalizePhone(value) {
 }
 
 function splitName(value) {
+  // ExamCompass fullname is stored as "Surname Firstname".
+  // Paystack expects first_name followed by last_name.
+  // Example: "Timothy Richard" -> first_name "Richard", last_name "Timothy".
   const parts = String(value || "Student").trim().split(/\s+/).filter(Boolean);
-  return { firstName: parts.shift() || "Student", lastName: parts.join(" ") || "Student" };
+
+  if (!parts.length) {
+    return { firstName: "Student", lastName: "Student" };
+  }
+
+  if (parts.length === 1) {
+    return { firstName: parts[0], lastName: parts[0] };
+  }
+
+  const firstName = parts.pop();
+  const lastName = parts.join(" ");
+
+  return {
+    firstName: firstName || "Student",
+    lastName: lastName || "Student"
+  };
 }
 
 function publicDedicatedAccount(account) {
@@ -603,14 +621,15 @@ router.post("/dedicated-account", authMiddleware, async (req, res) => {
   try {
     if (req.body?.consent !== true) return res.status(400).json({ success: false, message: "Please confirm that you authorize ExamCompass to use your profile details to create your dedicated bank account." });
     if (!userId || !mongoose.isValidObjectId(userId)) return res.status(401).json({ success: false, message: "Your authenticated student account could not be identified." });
-    const user = await User.findById(userId).select("email fullname phone");
+    const user = await User.findById(userId).select("email fullname name firstName lastName phone phoneNumber mobile country");
     if (!user) return res.status(404).json({ success: false, message: "User not found." });
     const email = String(user.email || "").trim().toLowerCase();
-    const fullName = String(user.fullname || "").trim();
-    const phone = normalizePhone(user.phone);
+    const fullName = String(user.fullname || user.name || `${user.firstName || ""} ${user.lastName || ""}`.trim()).trim();
+    const phone = normalizePhone(user.phone || user.phoneNumber || user.mobile);
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ success: false, message: "Add a valid email address to your student profile before creating a dedicated account." });
     if (!fullName || fullName.toLowerCase() === "student") return res.status(400).json({ success: false, message: "Add your full name to your student profile before creating a dedicated account." });
     if (!phone) return res.status(400).json({ success: false, message: "Add a valid Nigerian phone number to your student profile before creating a dedicated account." });
+    if (user.country && !/^(NG|NIGERIA)$/i.test(String(user.country).trim())) return res.status(400).json({ success: false, message: "Nigerian dedicated virtual accounts are available only for Nigerian profiles." });
 
     let wallet = await getWallet(userId);
     if (wallet.dedicatedAccount?.accountNumber && wallet.dedicatedAccount.active) return res.json({ success: true, alreadyAssigned: true, account: publicDedicatedAccount(wallet.dedicatedAccount), message: "Your dedicated bank account is already active." });
