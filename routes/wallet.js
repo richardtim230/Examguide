@@ -1,0 +1,922 @@
+/**
+ * ExamGuard / ExamCompass Personal Wallet API
+ *
+ * Mount in index.js:
+ *   import walletRoutes from "./routes/wallet.js";
+ *   app.use("/api/wallet", walletRoutes);
+ *
+ * Required environment:
+ *   PAYSTACK_SECRET_KEY=sk_live_...
+ *   FRONTEND_ORIGIN=https://...
+ * Optional:
+ *   WALLET_MIN_FUNDING_NAIRA=100
+ *   WALLET_MAX_FUNDING_NAIRA=5000000
+ *   WALLET_POINT_RATE=1                 // credit points per ₦1
+ *   WALLET_MIN_WITHDRAWAL_NAIRA=500
+ *
+ * Important accounting rules:
+ * - wallet.balance is deposited / non-withdrawable money.
+ * - wallet.earnedCashBalance is earned cash and is withdrawable.
+ * - User.creditPoints is the platform's existing spendable credit-point balance.
+ * - Purchased points are recorded with source="wallet_purchase"; they are never
+ *   added to earnedCashBalance and cannot be withdrawn.
+ * - All wallet movements are recorded in WalletTransaction.
+ *
+ * This file deliberately does not change the existing User schema. It stores
+ * wallet balances in a separate Wallet collection keyed to the authenticated
+ * User document.
+ */
+
+import express from "express";
+import mongoose from "mongoose";
+import crypto from "crypto";
+import User from "../models/User.js";
+import authMiddleware from "../middleware/auth.js";
+
+const router = express.Router();
+
+const PAYSTACK_BASE = "https://api.paystack.co";
+const MIN_FUNDING = Number(process.env.WALLET_MIN_FUNDING_NAIRA || 100);
+const MAX_FUNDING = Number(process.env.WALLET_MAX_FUNDING_NAIRA || 5000000);
+const POINT_RATE = Number(process.env.WALLET_POINT_RATE || 1);
+const MIN_WITHDRAWAL = Number(process.env.WALLET_MIN_WITHDRAWAL_NAIRA || 500);
+const DVA_LOCK_MS = 3 * 60 * 1000;
+
+const walletSchema = new mongoose.Schema({
+  user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, unique: true, index: true },
+  currency: { type: String, default: "NGN" },
+  // Deposited funds. Not withdrawable.
+  balance: { type: Number, default: 0, min: 0 },
+  // Cash earned from approved platform activities. Withdrawable.
+  earnedCashBalance: { type: Number, default: 0, min: 0 },
+  totalFunded: { type: Number, default: 0, min: 0 },
+  totalEarned: { type: Number, default: 0, min: 0 },
+  totalSpentOnPoints: { type: Number, default: 0, min: 0 },
+  totalWithdrawn: { type: Number, default: 0, min: 0 },
+  payoutAccount: {
+    bankCode: String,
+    bankName: String,
+    accountNumber: String,
+    accountName: String,
+    updatedAt: Date
+  },
+  // Paystack customer and permanently assigned student DVA.
+  paystackCustomerCode: { type: String, default: "", index: true },
+  dedicatedAccount: {
+    id: Number,
+    accountName: String,
+    accountNumber: String,
+    bankName: String,
+    bankSlug: String,
+    currency: { type: String, default: "NGN" },
+    active: { type: Boolean, default: false },
+    assigned: { type: Boolean, default: false },
+    createdAt: Date,
+    consentAt: Date,
+    consentedBy: String
+  },
+  dedicatedAccountCreationLockUntil: Date,
+  dvaReferences: [{ reference: { type: String, required: true }, amount: { type: Number, required: true }, createdAt: { type: Date, default: Date.now } }]
+}, { timestamps: true });
+
+const transactionSchema = new mongoose.Schema({
+  user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
+  wallet: { type: mongoose.Schema.Types.ObjectId, ref: "Wallet", required: true, index: true },
+  type: {
+    type: String,
+    enum: [
+      "funding", "points_purchase", "earned_cash_credit",
+      "withdrawal", "withdrawal_reversal", "adjustment"
+    ],
+    required: true
+  },
+  direction: { type: String, enum: ["credit", "debit"], required: true },
+  amount: { type: Number, required: true, min: 0 },
+  currency: { type: String, default: "NGN" },
+  status: { type: String, enum: ["pending", "successful", "failed", "reversed"], default: "pending", index: true },
+  reference: { type: String, unique: true, sparse: true, index: true },
+  description: { type: String, default: "" },
+  // "personal_wallet" or "earned_cash"; points are always platform-use-only.
+  balanceType: { type: String, enum: ["personal_wallet", "earned_cash", "credit_points"], default: "personal_wallet" },
+  metadata: { type: mongoose.Schema.Types.Mixed, default: {} },
+  completedAt: Date
+}, { timestamps: true });
+
+const withdrawalSchema = new mongoose.Schema({
+  user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
+  wallet: { type: mongoose.Schema.Types.ObjectId, ref: "Wallet", required: true },
+  amount: { type: Number, required: true, min: 1 },
+  status: { type: String, enum: ["pending", "processing", "paid", "rejected", "failed"], default: "pending", index: true },
+  reference: { type: String, required: true, unique: true },
+  payoutAccount: {
+    bankCode: String,
+    bankName: String,
+    accountNumber: String,
+    accountName: String
+  },
+  adminNote: String,
+  processedAt: Date
+}, { timestamps: true });
+
+const Wallet = mongoose.models.Wallet || mongoose.model("Wallet", walletSchema);
+const WalletTransaction = mongoose.models.WalletTransaction || mongoose.model("WalletTransaction", transactionSchema);
+const WalletWithdrawal = mongoose.models.WalletWithdrawal || mongoose.model("WalletWithdrawal", withdrawalSchema);
+
+const naira = value => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+const makeReference = prefix => `${prefix}-${Date.now()}-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
+
+function getUserId(req) {
+  return req.user?.id || req.user?._id || req.user?.userId || req.user?.user?.id || req.user?.user?._id;
+}
+
+function normalizePhone(value) {
+  const raw = String(value || "").trim();
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length === 11 && digits.startsWith("0")) return `+234${digits.slice(1)}`;
+  if (digits.length === 13 && digits.startsWith("234")) return `+${digits}`;
+  if (raw.startsWith("+") && digits.length >= 10) return `+${digits}`;
+  return "";
+}
+
+function splitName(value) {
+  const parts = String(value || "Student").trim().split(/\s+/).filter(Boolean);
+  return { firstName: parts.shift() || "Student", lastName: parts.join(" ") || "Student" };
+}
+
+function publicDedicatedAccount(account) {
+  if (!account?.accountNumber || !account.active) return null;
+  return {
+    id: account.id || null,
+    accountName: account.accountName || "",
+    accountNumber: account.accountNumber || "",
+    bankName: account.bankName || "",
+    bankSlug: account.bankSlug || "",
+    currency: account.currency || "NGN",
+    active: Boolean(account.active),
+    assigned: Boolean(account.assigned),
+    createdAt: account.createdAt || null
+  };
+}
+
+async function getWallet(userId, session = null) {
+  let query = Wallet.findOneAndUpdate(
+    { user: userId },
+    { $setOnInsert: { user: userId } },
+    { new: true, upsert: true, setDefaultsOnInsert: true }
+  );
+  if (session) query = query.session(session);
+  return query;
+}
+
+async function paystackRequest(endpoint, options = {}) {
+  const secret = process.env.PAYSTACK_SECRET_KEY;
+  if (!secret) {
+    const error = new Error("Paystack is not configured. Set PAYSTACK_SECRET_KEY.");
+    error.status = 503;
+    throw error;
+  }
+  const response = await fetch(`${PAYSTACK_BASE}${endpoint}`, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${secret}`,
+      "Content-Type": "application/json",
+      ...(options.headers || {})
+    }
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.status) {
+    const error = new Error(data.message || "Paystack request failed.");
+    error.status = response.status || 502;
+    error.paystack = data;
+    throw error;
+  }
+  return data.data;
+}
+
+async function completeFunding(reference) {
+  const tx = await WalletTransaction.findOne({ reference, type: "funding" });
+  if (!tx) {
+    const error = new Error("Wallet funding reference was not found.");
+    error.status = 404;
+    throw error;
+  }
+  if (tx.status === "successful") return { alreadyProcessed: true, transaction: tx };
+
+  const payment = await paystackRequest(`/transaction/verify/${encodeURIComponent(reference)}`);
+  if (payment.status !== "success") {
+    await WalletTransaction.updateOne(
+      { _id: tx._id, status: "pending" },
+      { $set: { status: "failed", metadata: { ...tx.metadata, paystackStatus: payment.status } } }
+    );
+    const error = new Error("Payment has not been completed successfully.");
+    error.status = 400;
+    throw error;
+  }
+
+  const paidNaira = naira(Number(payment.amount) / 100);
+  if (paidNaira !== naira(tx.amount)) {
+    const error = new Error("Verified payment amount does not match the wallet funding request.");
+    error.status = 409;
+    throw error;
+  }
+  if (payment.currency && payment.currency !== "NGN") {
+    const error = new Error("Only NGN payments are accepted for this wallet.");
+    error.status = 400;
+    throw error;
+  }
+
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      const currentTx = await WalletTransaction.findOne({ _id: tx._id, status: "pending" }).session(session);
+      if (!currentTx) {
+        const latest = await WalletTransaction.findById(tx._id).session(session);
+        result = { alreadyProcessed: true, transaction: latest };
+        return;
+      }
+      const wallet = await Wallet.findById(currentTx.wallet).session(session);
+      if (!wallet) throw new Error("Wallet record not found.");
+      wallet.balance = naira(wallet.balance + paidNaira);
+      wallet.totalFunded = naira(wallet.totalFunded + paidNaira);
+      await wallet.save({ session });
+
+      currentTx.status = "successful";
+      currentTx.completedAt = new Date();
+      currentTx.metadata = {
+        ...currentTx.metadata,
+        paystackTransactionId: payment.id,
+        channel: payment.channel,
+        paidAt: payment.paid_at
+      };
+      await currentTx.save({ session });
+      result = { alreadyProcessed: false, transaction: currentTx };
+    });
+    return result;
+  } finally {
+    await session.endSession();
+  }
+}
+
+// GET /api/wallet — current balances and summary.
+router.get("/", authMiddleware, async (req, res) => {
+  try {
+    const userId = getUserId(req);
+    const [wallet, user] = await Promise.all([
+      getWallet(userId),
+      User.findById(userId).select("creditPoints fullname username email")
+    ]);
+    if (!user) return res.status(404).json({ message: "User not found." });
+
+    res.json({
+      success: true,
+      wallet: {
+        balance: wallet.balance,
+        personalWalletBalance: wallet.balance,
+        earnedCashBalance: wallet.earnedCashBalance,
+        withdrawableBalance: wallet.earnedCashBalance,
+        creditPoints: Number(user.creditPoints || 0),
+        currency: wallet.currency,
+        totalFunded: wallet.totalFunded,
+        totalEarned: wallet.totalEarned,
+        totalSpentOnPoints: wallet.totalSpentOnPoints,
+        totalWithdrawn: wallet.totalWithdrawn,
+        payoutAccount: wallet.payoutAccount || null,
+        dedicatedAccount: publicDedicatedAccount(wallet.dedicatedAccount),
+        hasDedicatedAccount: Boolean(wallet.dedicatedAccount?.accountNumber && wallet.dedicatedAccount?.active)
+      }
+    });
+  } catch (error) {
+    console.error("[Wallet] load error:", error);
+    res.status(500).json({ message: "Unable to load wallet." });
+  }
+});
+
+// GET /api/wallet/transactions?page=1&limit=20&type=funding
+router.get("/transactions", authMiddleware, async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+    const filter = { user: getUserId(req) };
+    if (req.query.type) filter.type = req.query.type;
+    if (req.query.status) filter.status = req.query.status;
+
+    const [transactions, total] = await Promise.all([
+      WalletTransaction.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      WalletTransaction.countDocuments(filter)
+    ]);
+    res.json({ success: true, transactions, pagination: { page, limit, total, pages: Math.ceil(total / limit) } });
+  } catch (error) {
+    console.error("[Wallet] transactions error:", error);
+    res.status(500).json({ message: "Unable to load wallet transactions." });
+  }
+});
+
+// POST /api/wallet/fund/initialize { amount, callbackUrl }
+router.post("/fund/initialize", authMiddleware, async (req, res) => {
+  try {
+    const amount = naira(req.body.amount);
+    if (!Number.isFinite(amount) || amount < MIN_FUNDING || amount > MAX_FUNDING) {
+      return res.status(400).json({ message: `Funding amount must be between ₦${MIN_FUNDING} and ₦${MAX_FUNDING.toLocaleString()}.` });
+    }
+    const user = await User.findById(getUserId(req)).select("email fullname username");
+    if (!user) return res.status(404).json({ message: "User not found." });
+    if (!user.email) return res.status(400).json({ message: "Add an email address to your account before funding your wallet." });
+
+    const wallet = await getWallet(user._id);
+    const reference = makeReference("WALLET-FUND");
+    const callbackUrl = typeof req.body.callbackUrl === "string" && /^https:\/\//i.test(req.body.callbackUrl)
+      ? req.body.callbackUrl
+      : `${(process.env.FRONTEND_ORIGIN || "https://examguard.com.ng").replace(/\/$/, "")}/personal-wallet.html`;
+
+    const tx = await WalletTransaction.create({
+      user: user._id,
+      wallet: wallet._id,
+      type: "funding",
+      direction: "credit",
+      amount,
+      status: "pending",
+      reference,
+      balanceType: "personal_wallet",
+      description: "Wallet funding",
+      metadata: { initiatedAt: new Date() }
+    });
+
+    try {
+      const payment = await paystackRequest("/transaction/initialize", {
+        method: "POST",
+        body: JSON.stringify({
+          email: user.email,
+          amount: Math.round(amount * 100),
+          currency: "NGN",
+          reference,
+          callback_url: callbackUrl,
+          metadata: {
+            purpose: "personal_wallet_funding",
+            userId: String(user._id),
+            walletId: String(wallet._id),
+            walletTransactionId: String(tx._id)
+          }
+        })
+      });
+      tx.metadata = { ...tx.metadata, accessCode: payment.access_code };
+      await tx.save();
+      return res.json({
+        success: true,
+        reference,
+        authorization_url: payment.authorization_url,
+        authorizationUrl: payment.authorization_url,
+        access_code: payment.access_code,
+        amount
+      });
+    } catch (error) {
+      tx.status = "failed";
+      tx.metadata = { ...tx.metadata, initializationError: error.message };
+      await tx.save();
+      throw error;
+    }
+  } catch (error) {
+    console.error("[Wallet] funding initialization error:", error);
+    res.status(error.status || 500).json({ message: error.message || "Unable to initialize wallet funding." });
+  }
+});
+
+// POST /api/wallet/fund/verify { reference }
+router.post("/fund/verify", authMiddleware, async (req, res) => {
+  try {
+    const { reference } = req.body;
+    if (!reference || typeof reference !== "string") return res.status(400).json({ message: "Payment reference is required." });
+    const tx = await WalletTransaction.findOne({ reference, user: getUserId(req), type: "funding" });
+    if (!tx) return res.status(404).json({ message: "Funding transaction not found." });
+    const result = await completeFunding(reference);
+    const wallet = await getWallet(getUserId(req));
+    res.json({
+      success: true,
+      alreadyProcessed: result.alreadyProcessed,
+      message: "Wallet funding verified.",
+      balance: wallet.balance,
+      transaction: result.transaction
+    });
+  } catch (error) {
+    res.status(error.status || 500).json({ message: error.message || "Unable to verify wallet funding." });
+  }
+});
+
+// POST /api/wallet/webhook — Paystack webhook. Set this URL in Paystack:
+// https://YOUR_API_HOST/api/wallet/webhook
+// Paystack signature is checked with PAYSTACK_SECRET_KEY and the transaction is
+// independently verified against Paystack before the wallet is credited.
+router.post("/webhook", async (req, res) => {
+  try {
+    const secret = process.env.PAYSTACK_SECRET_KEY;
+    if (!secret) return res.sendStatus(503);
+    const signature = req.headers["x-paystack-signature"];
+    const raw = req.rawBody;
+    if (!signature || !raw) return res.status(400).json({ message: "Missing Paystack signature or raw request body." });
+    const expected = crypto.createHmac("sha512", secret).update(raw).digest("hex");
+    const a = Buffer.from(String(signature));
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(401);
+
+    if (req.body?.event !== "charge.success") return res.sendStatus(200);
+    const eventData = req.body?.data || {};
+    const reference = String(eventData.reference || "").trim();
+    if (!reference) return res.sendStatus(200);
+
+    // Checkout funding uses a wallet transaction reference and is verified server-to-server.
+    const fundingTx = await WalletTransaction.findOne({ reference, type: "funding" });
+    if (fundingTx) {
+      try {
+        await completeFunding(reference);
+      } catch (error) {
+        console.error("[Wallet] webhook checkout funding processing error:", error);
+        return res.sendStatus(error.status === 400 ? 200 : 500);
+      }
+      return res.sendStatus(200);
+    }
+
+    // Paystack DVA transfers are identified by the dedicated_nuban channel.
+    const eventChannel = String(eventData.authorization?.channel || "").toLowerCase();
+    if (eventChannel !== "dedicated_nuban") return res.sendStatus(200);
+
+    const verified = await paystackRequest(`/transaction/verify/${encodeURIComponent(reference)}`);
+    const auth = verified.authorization || {};
+    const verifiedChannel = String(auth.channel || "").toLowerCase();
+    const receiverNumber = String(
+      auth.receiver_bank_account_number || auth.receiver_account_number || auth.account_number ||
+      verified.receiver_bank_account_number || eventData.authorization?.receiver_bank_account_number || ""
+    ).replace(/\D/g, "");
+    const customerCode = String(verified.customer?.customer_code || eventData.customer?.customer_code || "").trim();
+    const amountKobo = Number(verified.amount);
+    const verifiedReference = String(verified.reference || "").trim();
+    if (String(verified.status || "").toLowerCase() !== "success" || verifiedReference !== reference ||
+        !Number.isSafeInteger(amountKobo) || amountKobo <= 0 || String(verified.currency || "").toUpperCase() !== "NGN" ||
+        (verifiedChannel && verifiedChannel !== "dedicated_nuban")) {
+      console.warn("[Wallet][DVA] Transfer failed verification checks", { reference, status: verified.status, verifiedReference, amountKobo, currency: verified.currency, verifiedChannel });
+      return res.sendStatus(200);
+    }
+
+    let wallet = null;
+    if (receiverNumber) {
+      wallet = await Wallet.findOne({ "dedicatedAccount.accountNumber": receiverNumber, "dedicatedAccount.active": true });
+    }
+    // Customer-code fallback is only used when Paystack omits the receiving account number.
+    if (!wallet && !receiverNumber && customerCode) {
+      wallet = await Wallet.findOne({ paystackCustomerCode: customerCode, "dedicatedAccount.active": true });
+    }
+    if (!wallet) {
+      console.warn("[Wallet][DVA] No wallet matched receiving account", { reference, receiverAccountLast4: receiverNumber ? receiverNumber.slice(-4) : null, customerCode: customerCode || null });
+      return res.sendStatus(200);
+    }
+    if (receiverNumber && String(wallet.dedicatedAccount?.accountNumber) !== receiverNumber) return res.sendStatus(200);
+    if (!receiverNumber && customerCode && String(wallet.paystackCustomerCode) !== customerCode) return res.sendStatus(200);
+
+    const amount = naira(amountKobo / 100);
+    const payerName = String(auth.sender_name || `${eventData.customer?.first_name || ""} ${eventData.customer?.last_name || ""}`.trim() || "Bank transfer").trim();
+    const payerEmail = String(verified.customer?.email || eventData.customer?.email || "").trim().toLowerCase();
+    // Credit the balance and write the ledger entry in one MongoDB transaction.
+    // The unique transaction reference makes repeated webhook deliveries idempotent.
+    const session = await mongoose.startSession();
+    let duplicate = false;
+    try {
+      await session.withTransaction(async () => {
+        const existing = await WalletTransaction.findOne({ reference }).session(session);
+        if (existing) { duplicate = true; return; }
+        const currentWallet = await Wallet.findById(wallet._id).session(session);
+        if (!currentWallet || !currentWallet.dedicatedAccount?.active ||
+            (receiverNumber && String(currentWallet.dedicatedAccount.accountNumber) !== receiverNumber)) {
+          throw new Error("The receiving dedicated account is no longer active or does not match.");
+        }
+        currentWallet.balance = naira(currentWallet.balance + amount);
+        currentWallet.totalFunded = naira(currentWallet.totalFunded + amount);
+        currentWallet.dvaReferences.push({ reference, amount, createdAt: new Date(verified.paid_at || Date.now()) });
+        await currentWallet.save({ session });
+        await WalletTransaction.create([{
+          user: currentWallet.user, wallet: currentWallet._id, type: "funding", direction: "credit", amount,
+          status: "successful", reference, balanceType: "personal_wallet",
+          description: "Paystack dedicated virtual account bank transfer",
+          completedAt: new Date(verified.paid_at || Date.now()),
+          metadata: {
+            source: "paystack_dva", paystackTransactionId: String(verified.id || ""),
+            channel: verifiedChannel || "dedicated_nuban", payerName, payerEmail,
+            senderBank: String(auth.sender_bank || ""),
+            receivingBank: String(auth.receiver_bank || currentWallet.dedicatedAccount?.bankName || ""),
+            receivingAccountLast4: receiverNumber.slice(-4), paystackCustomerCode: customerCode || currentWallet.paystackCustomerCode || ""
+          }
+        }], { session });
+      });
+    } finally {
+      await session.endSession();
+    }
+    if (duplicate) return res.status(200).json({ received: true, duplicate: true });
+    console.info("[Wallet][DVA] Student wallet credited", { walletId: String(wallet._id), userId: String(wallet.user), reference, amount, receiverAccountLast4: receiverNumber.slice(-4) });
+    return res.status(200).json({ received: true, handled: "student_wallet_dva" });
+  } catch (error) {
+    console.error("[Wallet] Paystack webhook error:", error);
+    return res.sendStatus(500);
+  }
+});
+
+// POST /api/wallet/points/purchase { amount } — debit personal wallet, credit
+// the existing User.creditPoints field. Purchased points are not cash/earnings.
+router.post("/points/purchase", authMiddleware, async (req, res) => {
+  const amount = naira(req.body.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_FUNDING) {
+    return res.status(400).json({ message: "Enter a valid amount to convert to credit points." });
+  }
+  if (!Number.isFinite(POINT_RATE) || POINT_RATE <= 0) {
+    return res.status(500).json({ message: "Wallet point conversion rate is not configured correctly." });
+  }
+
+  const userId = getUserId(req);
+  const session = await mongoose.startSession();
+  try {
+    let response;
+    await session.withTransaction(async () => {
+      const wallet = await getWallet(userId, session);
+      const user = await User.findById(userId).session(session);
+      if (!user) {
+        const error = new Error("User not found.");
+        error.status = 404;
+        throw error;
+      }
+      if (wallet.balance < amount) {
+        const error = new Error("Insufficient personal wallet balance.");
+        error.status = 400;
+        throw error;
+      }
+      const points = Math.floor(amount * POINT_RATE);
+      if (points < 1) {
+        const error = new Error("This amount is too small to purchase credit points.");
+        error.status = 400;
+        throw error;
+      }
+
+      wallet.balance = naira(wallet.balance - amount);
+      wallet.totalSpentOnPoints = naira(wallet.totalSpentOnPoints + amount);
+      user.creditPoints = Number(user.creditPoints || 0) + points;
+      await wallet.save({ session });
+      await user.save({ session });
+
+      const reference = makeReference("POINTS");
+      await WalletTransaction.create([{
+        user: userId,
+        wallet: wallet._id,
+        type: "points_purchase",
+        direction: "debit",
+        amount,
+        status: "successful",
+        reference,
+        balanceType: "personal_wallet",
+        description: `Purchased ${points.toLocaleString()} platform credit points`,
+        completedAt: new Date(),
+        metadata: { points, pointRate: POINT_RATE, source: "wallet_purchase", withdrawable: false }
+      }], { session });
+
+      response = { points, creditPoints: user.creditPoints, personalWalletBalance: wallet.balance, reference };
+    });
+    res.json({ success: true, message: "Credit points purchased successfully.", ...response });
+  } catch (error) {
+    console.error("[Wallet] points purchase error:", error);
+    res.status(error.status || 500).json({ message: error.message || "Unable to purchase credit points." });
+  } finally {
+    await session.endSession();
+  }
+});
+
+// GET /api/wallet/dedicated-account — retrieve this student's assigned Paystack DVA.
+router.get("/dedicated-account", authMiddleware, async (req, res) => {
+  try {
+    const wallet = await getWallet(getUserId(req));
+    return res.json({ success: true, account: publicDedicatedAccount(wallet.dedicatedAccount), accountReady: Boolean(wallet.dedicatedAccount?.accountNumber && wallet.dedicatedAccount?.active) });
+  } catch (error) {
+    console.error("[Wallet][DVA] load failed:", error);
+    return res.status(500).json({ success: false, message: "Unable to load your dedicated bank account." });
+  }
+});
+
+// POST /api/wallet/dedicated-account { consent: true }
+// Creates/reuses a Paystack customer and permanently assigns one DVA per student wallet.
+router.post("/dedicated-account", authMiddleware, async (req, res) => {
+  const userId = getUserId(req);
+  let lockAcquired = false;
+  try {
+    if (req.body?.consent !== true) return res.status(400).json({ success: false, message: "Please confirm that you authorize ExamCompass to use your profile details to create your dedicated bank account." });
+    if (!userId || !mongoose.isValidObjectId(userId)) return res.status(401).json({ success: false, message: "Your authenticated student account could not be identified." });
+    const user = await User.findById(userId).select("email fullname name firstName lastName phone phoneNumber mobile country");
+    if (!user) return res.status(404).json({ success: false, message: "User not found." });
+    const email = String(user.email || "").trim().toLowerCase();
+    const fullName = String(user.fullname || user.name || `${user.firstName || ""} ${user.lastName || ""}`.trim()).trim();
+    const phone = normalizePhone(user.phone || user.phoneNumber || user.mobile);
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ success: false, message: "Add a valid email address to your student profile before creating a dedicated account." });
+    if (!fullName || fullName.toLowerCase() === "student") return res.status(400).json({ success: false, message: "Add your full name to your student profile before creating a dedicated account." });
+    if (!phone) return res.status(400).json({ success: false, message: "Add a valid Nigerian phone number to your student profile before creating a dedicated account." });
+    if (user.country && !/^(NG|NIGERIA)$/i.test(String(user.country).trim())) return res.status(400).json({ success: false, message: "Nigerian dedicated virtual accounts are available only for Nigerian profiles." });
+
+    let wallet = await getWallet(userId);
+    if (wallet.dedicatedAccount?.accountNumber && wallet.dedicatedAccount.active) return res.json({ success: true, alreadyAssigned: true, account: publicDedicatedAccount(wallet.dedicatedAccount), message: "Your dedicated bank account is already active." });
+
+    const now = new Date();
+    const lock = await Wallet.findOneAndUpdate(
+      { user: userId, $and: [
+        { $or: [{ "dedicatedAccount.accountNumber": { $exists: false } }, { "dedicatedAccount.active": false }, { "dedicatedAccount.accountNumber": null }] },
+        { $or: [{ dedicatedAccountCreationLockUntil: { $exists: false } }, { dedicatedAccountCreationLockUntil: null }, { dedicatedAccountCreationLockUntil: { $lt: now } }] }
+      ] },
+      { $set: { dedicatedAccountCreationLockUntil: new Date(Date.now() + DVA_LOCK_MS) } },
+      { new: true }
+    ).lean();
+    if (!lock) {
+      wallet = await Wallet.findOne({ user: userId });
+      if (wallet?.dedicatedAccount?.accountNumber && wallet.dedicatedAccount.active) return res.json({ success: true, alreadyAssigned: true, account: publicDedicatedAccount(wallet.dedicatedAccount) });
+      return res.status(409).json({ success: false, message: "A dedicated account request is already being processed. Please wait briefly and refresh." });
+    }
+    lockAcquired = true;
+
+    const { firstName, lastName } = splitName(fullName);
+    const metadata = { examcompassUserId: String(userId), examcompassWalletId: String(lock._id), purpose: "student_wallet_funding" };
+    let customer = null;
+    if (lock.paystackCustomerCode) {
+      try { customer = await paystackRequest(`/customer/${encodeURIComponent(lock.paystackCustomerCode)}`); }
+      catch (e) { if (e.status !== 404) throw e; }
+    }
+    if (!customer) {
+      try { customer = await paystackRequest(`/customer/${encodeURIComponent(email)}`); }
+      catch (e) { if (e.status !== 404) throw e; }
+    }
+    if (customer?.customer_code) {
+      const mappedUser = customer.metadata?.examcompassUserId;
+      if (mappedUser && String(mappedUser) !== String(userId)) {
+        const conflict = new Error("This email is already linked to another ExamCompass wallet. Contact support to resolve the Paystack customer mapping.");
+        conflict.status = 409; throw conflict;
+      }
+      const updated = await paystackRequest(`/customer/${encodeURIComponent(customer.customer_code)}`, {
+        method: "PUT", body: JSON.stringify({ first_name: firstName, last_name: lastName, phone, metadata })
+      });
+      customer = { ...customer, ...updated };
+    } else {
+      try {
+        customer = await paystackRequest("/customer", { method: "POST", body: JSON.stringify({ email, first_name: firstName, last_name: lastName, phone, metadata }) });
+      } catch (createError) {
+        if (![400, 409].includes(createError.status)) throw createError;
+        customer = await paystackRequest(`/customer/${encodeURIComponent(email)}`);
+        if (customer?.customer_code) {
+          const updated = await paystackRequest(`/customer/${encodeURIComponent(customer.customer_code)}`, { method: "PUT", body: JSON.stringify({ first_name: firstName, last_name: lastName, phone, metadata }) });
+          customer = { ...customer, ...updated };
+        }
+      }
+    }
+    if (!customer?.customer_code) throw new Error("Paystack did not return a valid customer code.");
+
+    let dva = customer.dedicated_account;
+    if (!(dva?.account_number && dva?.active && dva?.assigned)) {
+      const requestBody = { customer: customer.customer_code, first_name: firstName, last_name: lastName, phone };
+      if (String(process.env.PAYSTACK_SECRET_KEY || "").startsWith("sk_test_")) requestBody.preferred_bank = "test-bank";
+      dva = await paystackRequest("/dedicated_account", { method: "POST", body: JSON.stringify(requestBody) });
+    }
+    if (!dva?.account_number || !dva?.account_name || !(dva.active === true || Number(dva.active) === 1)) throw new Error("Paystack did not return an active dedicated bank account. Check the Paystack dashboard and try again.");
+
+    const accountRecord = {
+      id: Number(dva.id) || undefined,
+      accountName: String(dva.account_name), accountNumber: String(dva.account_number),
+      bankName: String(dva.bank?.name || ""),
+      bankSlug: String(dva.bank?.slug || dva.bank?.name || "").toLowerCase().replace(/\s+/g, "-"),
+      currency: String(dva.currency || "NGN").toUpperCase(), active: true, assigned: Boolean(dva.assigned),
+      createdAt: dva.created_at ? new Date(dva.created_at) : new Date(), consentAt: new Date(), consentedBy: String(userId)
+    };
+    await Wallet.updateOne({ _id: lock._id, user: userId }, {
+      $set: { paystackCustomerCode: String(customer.customer_code), dedicatedAccount: accountRecord },
+      $unset: { dedicatedAccountCreationLockUntil: "" }
+    }, { runValidators: true });
+    const saved = await Wallet.findOne({ _id: lock._id, user: userId, paystackCustomerCode: String(customer.customer_code), "dedicatedAccount.accountNumber": accountRecord.accountNumber, "dedicatedAccount.active": true }).lean();
+    if (!saved?.dedicatedAccount?.accountNumber) throw new Error("Paystack created the account, but ExamCompass could not confirm that it was saved. Do not retry repeatedly; contact support.");
+    lockAcquired = false;
+    console.info("[Wallet][DVA] Dedicated account assigned", { userId: String(userId), customerCode: customer.customer_code, accountNumberLast4: accountRecord.accountNumber.slice(-4), bankName: accountRecord.bankName, walletId: String(saved._id) });
+    return res.status(201).json({ success: true, account: publicDedicatedAccount(saved.dedicatedAccount), message: "Your dedicated bank account is ready. You can now fund your ExamCompass wallet by bank transfer." });
+  } catch (error) {
+    if (lockAcquired) await Wallet.updateOne({ user: userId }, { $unset: { dedicatedAccountCreationLockUntil: "" } }).catch(() => {});
+    console.error("[Wallet][DVA] Account creation failed:", { userId: String(userId || ""), status: error.status, message: error.message, paystackMessage: error.paystack?.message });
+    return res.status(error.status || 502).json({ success: false, message: error.message || "Unable to create your dedicated bank account." });
+  }
+});
+
+// GET /api/wallet/account — saved payout account details (not a Paystack DVA).
+router.get("/account", authMiddleware, async (req, res) => {
+  try {
+    const wallet = await getWallet(getUserId(req));
+    res.json({ success: true, account: wallet.payoutAccount || null, virtualAccount: publicDedicatedAccount(wallet.dedicatedAccount), dedicatedAccount: publicDedicatedAccount(wallet.dedicatedAccount) });
+  } catch (error) {
+    res.status(500).json({ message: "Unable to load wallet account details." });
+  }
+});
+
+// PUT /api/wallet/account — save bank account for earned-cash withdrawals.
+router.put("/account", authMiddleware, async (req, res) => {
+  try {
+    const { bankCode, bankName, accountNumber, accountName } = req.body;
+    if (![bankCode, bankName, accountNumber, accountName].every(v => typeof v === "string" && v.trim())) {
+      return res.status(400).json({ message: "Bank name, bank code, account number and account name are required." });
+    }
+    if (!/^\d{10}$/.test(accountNumber.trim())) return res.status(400).json({ message: "Enter a valid 10-digit Nigerian account number." });
+    const wallet = await getWallet(getUserId(req));
+    wallet.payoutAccount = {
+      bankCode: bankCode.trim(),
+      bankName: bankName.trim(),
+      accountNumber: accountNumber.trim(),
+      accountName: accountName.trim(),
+      updatedAt: new Date()
+    };
+    await wallet.save();
+    res.json({ success: true, message: "Payout account saved.", account: wallet.payoutAccount });
+  } catch (error) {
+    res.status(500).json({ message: "Unable to save payout account." });
+  }
+});
+
+// POST /api/wallet/withdraw { amount } — requests withdrawal from earned cash ONLY.
+// This endpoint reserves the amount by reducing earnedCashBalance immediately.
+router.post("/withdraw", authMiddleware, async (req, res) => {
+  const amount = naira(req.body.amount);
+  if (!Number.isFinite(amount) || amount < MIN_WITHDRAWAL) {
+    return res.status(400).json({ message: `Minimum withdrawal is ₦${MIN_WITHDRAWAL.toLocaleString()}.` });
+  }
+  const userId = getUserId(req);
+  const session = await mongoose.startSession();
+  try {
+    let withdrawal;
+    await session.withTransaction(async () => {
+      const wallet = await getWallet(userId, session);
+      if (!wallet.payoutAccount?.accountNumber) {
+        const error = new Error("Save a payout bank account before requesting a withdrawal.");
+        error.status = 400;
+        throw error;
+      }
+      if (wallet.earnedCashBalance < amount) {
+        const error = new Error("Insufficient withdrawable earned cash. Deposited wallet funds and purchased credit points cannot be withdrawn.");
+        error.status = 400;
+        throw error;
+      }
+      wallet.earnedCashBalance = naira(wallet.earnedCashBalance - amount);
+      await wallet.save({ session });
+
+      const reference = makeReference("WITHDRAW");
+      [withdrawal] = await WalletWithdrawal.create([{
+        user: userId,
+        wallet: wallet._id,
+        amount,
+        reference,
+        payoutAccount: wallet.payoutAccount,
+        status: "pending"
+      }], { session });
+
+      await WalletTransaction.create([{
+        user: userId,
+        wallet: wallet._id,
+        type: "withdrawal",
+        direction: "debit",
+        amount,
+        status: "pending",
+        reference,
+        balanceType: "earned_cash",
+        description: "Earned cash withdrawal request",
+        metadata: { withdrawalId: String(withdrawal._id) }
+      }], { session });
+    });
+    res.status(201).json({ success: true, message: "Withdrawal request submitted for review.", withdrawal });
+  } catch (error) {
+    res.status(error.status || 500).json({ message: error.message || "Unable to submit withdrawal request." });
+  } finally {
+    await session.endSession();
+  }
+});
+
+// GET /api/wallet/withdrawals — the student's own withdrawal requests.
+router.get("/withdrawals", authMiddleware, async (req, res) => {
+  try {
+    const withdrawals = await WalletWithdrawal.find({ user: getUserId(req) }).sort({ createdAt: -1 }).limit(100).lean();
+    res.json({ success: true, withdrawals });
+  } catch (error) {
+    res.status(500).json({ message: "Unable to load withdrawal requests." });
+  }
+});
+
+/**
+ * Internal integration helper for trusted server-side earning/task handlers.
+ * Import it from this module and call it only AFTER validating that the
+ * underlying earning activity is legitimate and has not already been paid.
+ *
+ * Example:
+ *   import { creditEarnedCash } from "./wallet.js";
+ *   await creditEarnedCash(userId, amount, "Approved task reward", uniqueRef);
+ *
+ * Never expose this helper through a public client-controlled request.
+ */
+export async function creditEarnedCash(userId, amountInput, description = "Platform earnings", reference = null, metadata = {}) {
+  const amount = naira(amountInput);
+  if (!mongoose.isValidObjectId(userId) || !Number.isFinite(amount) || amount <= 0) {
+    throw new Error("A valid user ID and positive earning amount are required.");
+  }
+  const session = await mongoose.startSession();
+  try {
+    let updatedWallet;
+    await session.withTransaction(async () => {
+      const wallet = await getWallet(userId, session);
+      const ref = reference || makeReference("EARN");
+      const existing = await WalletTransaction.findOne({ reference: ref }).session(session);
+      if (existing) {
+        updatedWallet = wallet;
+        return;
+      }
+      wallet.earnedCashBalance = naira(wallet.earnedCashBalance + amount);
+      wallet.totalEarned = naira(wallet.totalEarned + amount);
+      await wallet.save({ session });
+      await WalletTransaction.create([{
+        user: userId,
+        wallet: wallet._id,
+        type: "earned_cash_credit",
+        direction: "credit",
+        amount,
+        status: "successful",
+        reference: ref,
+        balanceType: "earned_cash",
+        description,
+        completedAt: new Date(),
+        metadata
+      }], { session });
+      updatedWallet = wallet;
+    });
+    return updatedWallet;
+  } finally {
+    await session.endSession();
+  }
+}
+
+/**
+ * ADMIN WITHDRAWAL ACTIONS
+ * Keep these routes out of the student API unless your admin dashboard needs
+ * them. They require a trusted role claim from your existing auth middleware.
+ * POST /api/wallet/admin/withdrawals/:id/process { status: "paid"|"rejected"|"failed", adminNote }
+ */
+router.post("/admin/withdrawals/:id/process", authMiddleware, async (req, res) => {
+  try {
+    const role = String(req.user?.role || "").toLowerCase();
+    if (!["admin", "superadmin"].includes(role)) return res.status(403).json({ message: "Admin access required." });
+    const { status, adminNote = "" } = req.body;
+    if (!["paid", "rejected", "failed"].includes(status)) return res.status(400).json({ message: "Invalid withdrawal status." });
+
+    const session = await mongoose.startSession();
+    let updated;
+    try {
+      await session.withTransaction(async () => {
+        const item = await WalletWithdrawal.findById(req.params.id).session(session);
+        if (!item) {
+          const error = new Error("Withdrawal request not found.");
+          error.status = 404;
+          throw error;
+        }
+        if (item.status !== "pending" && item.status !== "processing") {
+          const error = new Error("This withdrawal has already been finalized.");
+          error.status = 409;
+          throw error;
+        }
+        item.status = status;
+        item.adminNote = String(adminNote).slice(0, 500);
+        item.processedAt = new Date();
+        await item.save({ session });
+
+        const tx = await WalletTransaction.findOne({ reference: item.reference }).session(session);
+        if (tx) {
+          tx.status = status === "paid" ? "successful" : "reversed";
+          tx.completedAt = new Date();
+          await tx.save({ session });
+        }
+        if (status === "paid") {
+          await Wallet.updateOne({ _id: item.wallet }, { $inc: { totalWithdrawn: item.amount } }, { session });
+        } else {
+          // Return reserved earned cash if payout was rejected or failed.
+          await Wallet.updateOne({ _id: item.wallet }, { $inc: { earnedCashBalance: item.amount } }, { session });
+          await WalletTransaction.create([{
+            user: item.user,
+            wallet: item.wallet,
+            type: "withdrawal_reversal",
+            direction: "credit",
+            amount: item.amount,
+            status: "successful",
+            reference: makeReference("WITHDRAW-REVERSAL"),
+            balanceType: "earned_cash",
+            description: "Earned cash returned after withdrawal was not paid",
+            completedAt: new Date(),
+            metadata: { withdrawalId: String(item._id), outcome: status }
+          }], { session });
+        }
+        updated = item;
+      });
+    } finally {
+      await session.endSession();
+    }
+    res.json({ success: true, message: `Withdrawal marked ${status}.`, withdrawal: updated });
+  } catch (error) {
+    res.status(error.status || 500).json({ message: error.message || "Unable to process withdrawal." });
+  }
+});
+
+export default router;
