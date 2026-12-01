@@ -275,6 +275,7 @@ import resourcesGridFSRoutes from "./routes/resources-gridfs.js";
 import discussionsRouter from "./routes/discussions.js";
 import letRoutes from "./routes/let.js";
 import walletRoutes from "./routes/wallet.js";
+import banksRoutes from "./routes/banks.js";
 import lecturerDashboardRoutes from "./routes/lecturerDashboard.js";
 import aiMaterialRoutes from "./routes/aiMaterial.js";
 import theoryAnswersRoutes from "./routes/theoryAnswers.js";
@@ -3654,6 +3655,7 @@ app.use("/api/publishers", publishersRouter);
 app.use("/api/schools", schoolRegistrationRoutes);
 app.use('/api', assignmentsRouter);
 app.use("/api/wallet", walletRoutes);
+app.use("/api/banks", banksRoutes);
 app.use("/api/rccg/users", rccgUsersRouter);
 app.use("/api/admin", adminPostsRoutes);    // For /api/admin/allposts
 app.use("/api/myposts", myPostsRoutes); // For /api/blogger-dashboard/myposts
