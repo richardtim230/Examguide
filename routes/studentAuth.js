@@ -71,36 +71,30 @@ function authenticate(req, res, next) {
   }
 }
 
+// Fixed reward paid to the mock-test owner whenever a student
+// successfully gains access to start the mock test.
+const MOCK_CREATOR_TASK_POINT_REWARD = 16;
+
 /**
- * Credit the exam creator using the User model only.
+ * Credit the exam creator's task-point balance (User.points).
+ * This must never add the reward to User.creditPoints.
  *
- * Returns the updated creator when successful.
- * Returns null when the creator cannot be found or credited.
+ * Returns the updated creator when successful, otherwise null.
  */
-async function creditCreator(creatorId, amount) {
+async function creditCreatorTaskPoints(creatorId) {
   if (!creatorId) {
-    console.warn("Cannot credit exam creator: creatorId is missing.");
+    console.warn("Cannot award mock creator: creatorId is missing.");
     return null;
   }
 
   try {
-    const creator = await User.findById(creatorId);
-
-    if (!creator) {
-      console.warn(
-        `Cannot credit exam creator: User ${creatorId} was not found.`
-      );
-      return null;
-    }
-
-    creator.creditPoints =
-      Number(creator.creditPoints || 0) + Number(amount || 0);
-
-    await creator.save();
-
-    return creator;
+    return await User.findByIdAndUpdate(
+      creatorId,
+      { $inc: { points: MOCK_CREATOR_TASK_POINT_REWARD } },
+      { new: true, runValidators: true }
+    ).select("points creditPoints fullname email");
   } catch (err) {
-    console.error("Failed to credit exam creator:", err);
+    console.error("Failed to award mock creator task points:", err);
     return null;
   }
 }
@@ -330,10 +324,7 @@ router.post(
         const creatorId = examSet.createdBy;
 
         if (creatorId) {
-          creditedCreator = await creditCreator(
-            creatorId,
-            cost
-          );
+          creditedCreator = await creditCreatorTaskPoints(creatorId);
         }
 
         if (!creditedCreator) {
@@ -349,17 +340,18 @@ router.post(
       }
 
       const response = {
-        message: "Exam access granted. 20 credit points deducted.",
+        message: `Exam access granted. ${cost} credit points deducted. The mock creator received ${MOCK_CREATOR_TASK_POINT_REWARD} task points.`,
         deductedCredits: cost,
         creditPoints: remainingCredits,
         remainingCredits,
+        creatorTaskPointReward: MOCK_CREATOR_TASK_POINT_REWARD,
         examSet
       };
 
       if (creditedCreator) {
         response.creditedTo = {
           id: creditedCreator._id,
-          creditPoints: creditedCreator.creditPoints
+          taskPoints: Number(creditedCreator.points || 0)
         };
       } else if (creatorCreditError) {
         response.warning =
@@ -437,18 +429,19 @@ router.post(
 
       // Credit the exam creator using User only.
       const creatorId = examSet.createdBy;
-      const creditedCreator = await creditCreator(creatorId, cost);
+      const creditedCreator = await creditCreatorTaskPoints(creatorId);
 
       const response = {
-        message: "Exam access granted. 10 credit points deducted.",
+        message: `Exam access granted. ${cost} credit points deducted. The mock creator received ${MOCK_CREATOR_TASK_POINT_REWARD} task points.`,
         creditPoints: user.creditPoints,
+        creatorTaskPointReward: MOCK_CREATOR_TASK_POINT_REWARD,
         examSet
       };
 
       if (creditedCreator) {
         response.creditedTo = {
           id: creditedCreator._id,
-          creditPoints: creditedCreator.creditPoints
+          taskPoints: Number(creditedCreator.points || 0)
         };
       } else {
         response.warning =
