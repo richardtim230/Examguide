@@ -100,4 +100,26 @@ If images, diagrams, charts, handwritten notes, slide pictures or PDF pages are 
 Now make your own useful contribution. Teach or challenge something specific. Include the relevant course keywords and at least one clear example or illustration when appropriate.`;
   return generate(prompt, history, model, visualParts);
 }
+/** Generate a concise, student-friendly study summary from the uploaded notes and discussion. */
+export async function generateSummary({ materialText = '', history = [], model = 'gemini-flash', visualParts = [] } = {}) {
+  const prompt = `You are IntelliClass, preparing a useful revision summary for a university student.
+
+Write in clear, friendly, simple English. Keep every important technical keyword and course term from the supplied notes exactly as written, then explain each in plain language. Do not use unnecessary big grammar. Organise the summary with these headings:
+1. Main ideas
+2. Important keywords and simple meanings
+3. Step-by-step explanations
+4. Worked examples or practical illustrations
+5. Common mistakes or points to watch
+6. Quick revision questions
+
+Base the summary mainly on the uploaded material. Clearly label any extra explanation that is not explicitly in the notes. Do not invent facts, page numbers, citations or details that are not supported. If the material does not contain enough information for a section, say so briefly. Make the result rich but easy to revise.
+
+UPLOADED MATERIAL:
+${String(materialText).slice(0, 42000)}
+
+RECENT STUDY DISCUSSION:
+${history.slice(-30).map(message => `${message.senderName || message.senderType || 'Participant'}: ${message.content || ''}`).join('\n\n').slice(0, 18000)}`;
+  return generate(prompt, history, model, visualParts);
+}
+
 export { AGENTS };
