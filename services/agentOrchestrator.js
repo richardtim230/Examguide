@@ -22,14 +22,14 @@ function canFallback(error) {
   // 400/404 may mean a model is not enabled for this particular API project.
   return [400,404,429,500,502,503,504,529].includes(Number(error?.status)) || /high demand|overloaded|capacity|temporarily unavailable|rate.?limit|resource exhausted|model.*(not found|not available|unsupported)|not.*supported.*generatecontent/i.test(message);
 }
-async function callGemini(model, prompt, transcript) {
+async function callGemini(model, prompt, transcript, visualParts = []) {
   const key = process.env.GEMINI_API_KEY || process.env.AI_EXTRACTION_KEY;
   if (!key) throw Object.assign(new Error('Gemini API key is not configured on the server.'), { status: 503 });
   const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: `${transcript}\n\n${prompt}` }] }],
+      contents: [{ role: 'user', parts: [{ text: `${transcript}\n\n${prompt}` }, ...visualParts.map(item => ({ inline_data: { mime_type: item.mimeType, data: item.data } }))] }],
       generationConfig: { temperature: 0.75, maxOutputTokens: 1400 }
     }),
     signal: AbortSignal.timeout(60000)
@@ -40,7 +40,7 @@ async function callGemini(model, prompt, transcript) {
   if (!text) throw Object.assign(new Error('Gemini returned an empty response. Please try again.'), { status: 502 });
   return { text, tokens: data?.usageMetadata?.totalTokenCount || 0 };
 }
-async function generate(prompt, history, requestedModel = 'gemini-flash') {
+async function generate(prompt, history, requestedModel = 'gemini-flash', visualParts = []) {
   if (!hasGeminiKey()) throw Object.assign(new Error('Gemini is not configured. Add GEMINI_API_KEY to your Render environment variables.'), { status: 503 });
   const chosen = getModel(requestedModel);
   // Try the selected tier first, then other Gemini tiers if that model is
@@ -50,7 +50,7 @@ async function generate(prompt, history, requestedModel = 'gemini-flash') {
   let lastError;
   for (const option of ordered) {
     try {
-      const result = await callGemini(option.model, prompt, transcript);
+      const result = await callGemini(option.model, prompt, transcript, visualParts);
       return { ...result, model: option.id, modelName: option.name, modelId: option.model, usedFallback: option.id !== chosen.id };
     } catch (error) {
       lastError = error;
@@ -64,16 +64,40 @@ async function generate(prompt, history, requestedModel = 'gemini-flash') {
     : `The configured Gemini models are temporarily unavailable. ${detail || 'Please try again shortly.'}`;
   throw Object.assign(new Error(friendly), { status: quotaFailure ? 429 : (lastError?.status || 503) });
 }
-export async function runAgentTurn({ role, materialText, history, studentMessage, previousAgentMessages = [], model = 'gemini-flash' }) {
+export async function runAgentTurn({ role, materialText, history, studentMessage, previousAgentMessages = [], model = 'gemini-flash', visualParts = [] }) {
   const agent = AGENTS.find(item => item.id === role);
   if (!agent) throw new Error('Unknown IntelliClass agent');
-  const material = (materialText || '').slice(0, 22000);
+  const material = (materialText || '').slice(0, 42000);
   const previous = previousAgentMessages.slice(-8).map(message => `${message.senderName}: ${message.content}`).join('\n\n');
-  const prompt = `You are ${agent.name}, one distinct voice in IntelliClass, a serious but lively Nigerian university study circle.\nYOUR SPECIALIST MANDATE: ${agent.instruction}\n\nDISCUSSION CULTURE:\n- Sound like an excellent Nigerian lecturer: warm, confident, intellectually sharp, conversational and precise. Use standard Nigerian/British academic English; do not use slang, caricature, exaggerated pidgin or robotic phrases.\n- Speak to the other agents by name where relevant. Build on, challenge or correct what they actually said. This is a real discussion, not four unrelated mini-essays.\n- Make the explanation vivid: use a worked example, comparison, simple text illustration, equation or practical application where useful. Explain each example rather than merely naming it.\n- Be substantive (roughly 130-220 words); avoid generic openings, repetition and empty praise.\n- Ground claims about the uploaded notes in the notes. Distinguish clearly between “From your notes” and “Further explanation” when adding outside knowledge. Never invent a quotation, page, statistic or reference.\n- Keep the tone respectful and intellectually engaging. Never pretend to be human.\n\nUPLOADED MATERIAL (primary course source):\n${material || '[No readable material uploaded]'}\n\nSTUDENT'S LATEST CONTRIBUTION:\n${studentMessage || '[Continue the discussion]'}\n\nWHAT THE OTHER AGENTS HAVE SAID IN THIS TURN / RECENTLY:\n${previous || '[You are opening the discussion]'}\n\nNow contribute in your own role. Address at least one specific point from another agent when one exists. Do not repeat their full explanation.`;
-  return generate(prompt, history, model);
-}
-export async function generateSummary({ materialText, history, model = 'gemini-flash' }) {
-  const prompt = `Prepare a lecturer-quality revision note from this study-circle discussion. Organise it as: (1) core concepts and definitions, (2) step-by-step explanation, (3) practical worked example or illustration, (4) points the Critic corrected or qualified, (5) key takeaways, (6) three exam-style questions with concise answer guides. Separate what is explicitly in the uploaded material from further explanation. Use clear Nigerian academic English, not slang. Do not invent sources.\nMATERIAL:\n${(materialText || '').slice(0,16000)}\nDISCUSSION:\n${history.slice(-40).map(message => `${message.senderName}: ${message.content}`).join('\n\n')}`;
-  return generate(prompt, history, model);
+  const prompt = `You are ${agent.name}, one member of a lively Nigerian university study group.
+YOUR ROLE: ${agent.instruction}
+
+HOW TO SPEAK:
+- Use simple, natural, friendly Nigerian/British English. Sound like a helpful lecturer talking to students, not a textbook.
+- Prefer short sentences and familiar words. Explain difficult words the first time. Avoid unnecessary big grammar, long introductions and robotic phrases.
+- Be clear, accurate and specific. Give useful detail, not filler. Usually write 90-160 words unless the topic needs more.
+- Keep important course keywords and technical terms exactly as they appear in the uploaded material. Do not replace them with vague synonyms. Explain relevant keywords in plain language and connect them to the notes.
+- Use examples, small calculations, comparisons, simple text diagrams or Nigerian everyday situations when useful. Explain what the example shows.
+- Separate “From your material” from “Extra explanation” when adding facts not stated in the notes. Never invent quotes, page numbers, experiments, statistics or sources.
+- Refer to another agent's actual point when relevant. Agree, add to it, question it or correct it. Do not repeat the whole discussion.
+- Be warm, respectful and curious. No forced pidgin, slang or caricature.
+
+SPECIAL ROLE INSTRUCTIONS:
+${agent.instruction}
+
+UPLOADED COURSE MATERIAL (main source; preserve its key terms):
+${material || '[No text extracted. Use the attached visual material if present.]'}
+
+STUDENT'S LATEST MESSAGE:
+${studentMessage || '[Continue the discussion]'}
+
+WHAT THE OTHER AGENTS HAVE SAID:
+${previous || '[You are opening the discussion]'}
+
+VISUAL MATERIAL:
+If images, diagrams, charts, handwritten notes, slide pictures or PDF pages are attached, inspect them carefully. Read visible text and labels. Describe what is actually visible before explaining it. If unclear, say so instead of guessing.
+
+Now make your own useful contribution. Teach or challenge something specific. Include the relevant course keywords and at least one clear example or illustration when appropriate.`;
+  return generate(prompt, history, model, visualParts);
 }
 export { AGENTS };
