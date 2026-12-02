@@ -4,6 +4,7 @@ import Resources from "../models/Resources.js";
 import ResourceChapter from "../models/ResourceChapter.js";
 import User from "../models/User.js";
 import { authenticate } from "../middleware/authenticate.js";
+import { creditEarnedCashInSession, TASK_POINT_VALUE_NAIRA } from "./wallet.js";
 
 const router = express.Router();
 
@@ -247,6 +248,17 @@ router.post("/resources/:resourceId/chapters/:chapterId/unlock", authenticate, a
         return;
       }
 
+      const resource = await Resources.findById(resourceId).select("uploader").session(session);
+      if (!resource) {
+        const error = new Error("Resource not found.");
+        error.status = 404;
+        throw error;
+      }
+      const publisherId = resource.uploader && (resource.uploader._id || resource.uploader);
+      if (!publisherId || !isValidId(publisherId)) {
+        throw new Error("This resource does not have a valid publisher account. Please contact support.");
+      }
+
       const existing = await ResourceChapterUnlock.findOne({
         resource: resourceId, chapter: chapterId, user: userId
       }).session(session);
@@ -269,17 +281,48 @@ router.post("/resources/:resourceId/chapters/:chapterId/unlock", authenticate, a
         throw error;
       }
 
-      await ResourceChapterUnlock.create([{
+      const [unlockRecord] = await ResourceChapterUnlock.create([{
         resource: resourceId,
         chapter: chapterId,
         user: userId,
         cost: CHAPTER_UNLOCK_COST
       }], { session });
 
+      let publisherEarning = null;
+      // The publisher receives 15 of the 20 points. The remaining 5 points
+      // are retained by the platform. Self-unlocks do not generate earnings.
+      if (String(publisherId) !== String(userId)) {
+        const publisher = await User.findById(publisherId).select("_id").session(session);
+        if (!publisher) throw new Error("The publisher account for this resource could not be found.");
+        const publisherPoints = 15;
+        const earningAmount = Math.round((publisherPoints * TASK_POINT_VALUE_NAIRA + Number.EPSILON) * 100) / 100;
+        if (earningAmount > 0) {
+          await creditEarnedCashInSession(
+            publisherId,
+            earningAmount,
+            `CHAPTER-UNLOCK-${unlockRecord._id}`,
+            {
+              source: "resource_chapter_unlock",
+              unlockId: String(unlockRecord._id),
+              resourceId: String(resourceId),
+              chapterId: String(chapterId),
+              readerId: String(userId),
+              publisherPoints,
+              pointValueNaira: TASK_POINT_VALUE_NAIRA,
+              readerPaidPoints: CHAPTER_UNLOCK_COST,
+              platformRetainedPoints: CHAPTER_UNLOCK_COST - publisherPoints
+            },
+            session
+          );
+          publisherEarning = { points: publisherPoints, amount: earningAmount, currency: "NGN" };
+        }
+      }
+
       result = {
         alreadyUnlocked: false,
         free: false,
         creditPoints: Number(updatedUser.creditPoints || 0),
+        publisherEarning,
         chapter
       };
     });
@@ -290,6 +333,7 @@ router.post("/resources/:resourceId/chapters/:chapterId/unlock", authenticate, a
       message: result.alreadyUnlocked ? "This chapter is already unlocked." : "Chapter unlocked successfully.",
       alreadyUnlocked: result.alreadyUnlocked,
       creditPoints: result.creditPoints,
+      publisherEarning: result.publisherEarning || null,
       chapter: { ...chapterData, locked: false, isUnlocked: true, unlockCost: 0 }
     });
   } catch (err) {

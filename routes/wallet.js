@@ -933,6 +933,39 @@ export async function creditEarnedCash(userId, amountInput, description = "Platf
 }
 
 /**
+ * Credit earned cash inside an existing MongoDB transaction. Used when an
+ * earning must commit atomically with the activity that generated it.
+ */
+export async function creditEarnedCashInSession(userId, amountInput, reference, metadata = {}, session) {
+  const amount = naira(amountInput);
+  if (!mongoose.isValidObjectId(userId) || !Number.isFinite(amount) || amount <= 0 || !reference || !session) {
+    throw new Error("A valid user, positive earning, reference and transaction session are required.");
+  }
+
+  const existing = await WalletTransaction.findOne({ reference }).session(session);
+  if (existing) return await getWallet(userId, session);
+
+  const wallet = await getWallet(userId, session);
+  wallet.earnedCashBalance = naira(wallet.earnedCashBalance + amount);
+  wallet.totalEarned = naira(wallet.totalEarned + amount);
+  await wallet.save({ session });
+  await WalletTransaction.create([{
+    user: userId,
+    wallet: wallet._id,
+    type: "earned_cash_credit",
+    direction: "credit",
+    amount,
+    status: "successful",
+    reference,
+    balanceType: "earned_cash",
+    description: "Chapter unlock publisher earnings (15 points)",
+    completedAt: new Date(),
+    metadata
+  }], { session });
+  return wallet;
+}
+
+/**
  * ADMIN WITHDRAWAL ACTIONS
  * Keep these routes out of the student API unless your admin dashboard needs
  * them. They require a trusted role claim from your existing auth middleware.
