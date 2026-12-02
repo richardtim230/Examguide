@@ -4,9 +4,9 @@
  * attempted only for model availability/capacity errors, not invalid keys.
  */
 const GEMINI_MODELS = [
-  { id: 'gemini-flash', name: 'Gemini Flash · Fast', model: process.env.INTELLICLASS_GEMINI_FLASH_MODEL || 'gemini-3.8-flash', description: 'Fast everyday teaching and discussion.' },
-  { id: 'gemini-hydrogen', name: 'Gemini Hydrogen · Balanced', model: process.env.INTELLICLASS_GEMINI_MODEL || 'gemini-4-hydrogen', description: 'Balanced reasoning for normal study sessions.' },
-  { id: 'gemini-neon', name: 'Gemini Neon · Advanced', model: process.env.INTELLICLASS_GEMINI_ADVANCED_MODEL || 'gemini-4-neon', description: 'Deeper analysis, research and challenging concepts.' }
+  { id: 'gemini-flash', name: 'Gemini 3.8 Flash · Fast', model: process.env.INTELLICLASS_GEMINI_FLASH_MODEL || 'gemini-3.8-flash', description: 'Fast everyday teaching and discussion.' },
+  { id: 'gemini-balanced', name: 'Gemini 3.6 Flash · Balanced', model: process.env.INTELLICLASS_GEMINI_BALANCED_MODEL || 'gemini-3.6-flash', description: 'Balanced explanations and multi-step reasoning.' },
+  { id: 'gemini-lite', name: 'Gemini 3.5 Flash-Lite · Efficient', model: process.env.INTELLICLASS_GEMINI_LITE_MODEL || 'gemini-3.5-flash-lite', description: 'Efficient fallback for lighter requests.' }
 ];
 const AGENTS = [
   { id: 'tutor', name: 'AI Tutor', instruction: 'You are the lead lecturer. Teach accurately in clear, standard Nigerian academic English. Start from the foundation, define key terms, explain the WHY and HOW, then build to the advanced point. Use a relevant Nigerian everyday illustration when it genuinely helps (market pricing, transport, water tanks, cooking, power supply, campus life, local agriculture), but never force one. End with a short takeaway or a question that invites the group in.' },
@@ -16,7 +16,7 @@ const AGENTS = [
 ];
 const hasGeminiKey = () => Boolean(process.env.GEMINI_API_KEY || process.env.AI_EXTRACTION_KEY);
 export const configuredModels = () => hasGeminiKey() ? GEMINI_MODELS.map(({id,name,model,description}) => ({id,name,provider:'google',model,description})) : [];
-const getModel = id => GEMINI_MODELS.find(m => m.id === id) || GEMINI_MODELS[1];
+const getModel = id => GEMINI_MODELS.find(m => m.id === id) || GEMINI_MODELS[0];
 function canFallback(error) {
   const message = String(error?.message || '');
   // 400/404 may mean a model is not enabled for this particular API project.
@@ -40,7 +40,7 @@ async function callGemini(model, prompt, transcript) {
   if (!text) throw Object.assign(new Error('Gemini returned an empty response. Please try again.'), { status: 502 });
   return { text, tokens: data?.usageMetadata?.totalTokenCount || 0 };
 }
-async function generate(prompt, history, requestedModel = 'gemini-hydrogen') {
+async function generate(prompt, history, requestedModel = 'gemini-flash') {
   if (!hasGeminiKey()) throw Object.assign(new Error('Gemini is not configured. Add GEMINI_API_KEY to your Render environment variables.'), { status: 503 });
   const chosen = getModel(requestedModel);
   // Try the selected tier first, then other Gemini tiers if that model is
@@ -57,9 +57,14 @@ async function generate(prompt, history, requestedModel = 'gemini-hydrogen') {
       if (!canFallback(error)) throw error;
     }
   }
-  throw Object.assign(new Error(`All configured Gemini model options are temporarily unavailable. ${lastError?.message || 'Please try again shortly.'}`), { status: lastError?.status || 503 });
+  const detail = String(lastError?.message || '');
+  const quotaFailure = Number(lastError?.status) === 429 || /quota|resource.?exhausted|rate.?limit|free.?tier/i.test(detail);
+  const friendly = quotaFailure
+    ? 'Gemini free-tier quota has been reached for the currently available models. No other AI provider was used and no extra charge was made by this fallback attempt. Check your Google AI Studio usage and rate limits, then try again after the quota resets. You can also enable Gemini API billing if you need higher limits.'
+    : `The configured Gemini models are temporarily unavailable. ${detail || 'Please try again shortly.'}`;
+  throw Object.assign(new Error(friendly), { status: quotaFailure ? 429 : (lastError?.status || 503) });
 }
-export async function runAgentTurn({ role, materialText, history, studentMessage, previousAgentMessages = [], model = 'gemini-hydrogen' }) {
+export async function runAgentTurn({ role, materialText, history, studentMessage, previousAgentMessages = [], model = 'gemini-flash' }) {
   const agent = AGENTS.find(item => item.id === role);
   if (!agent) throw new Error('Unknown IntelliClass agent');
   const material = (materialText || '').slice(0, 22000);
@@ -67,7 +72,7 @@ export async function runAgentTurn({ role, materialText, history, studentMessage
   const prompt = `You are ${agent.name}, one distinct voice in IntelliClass, a serious but lively Nigerian university study circle.\nYOUR SPECIALIST MANDATE: ${agent.instruction}\n\nDISCUSSION CULTURE:\n- Sound like an excellent Nigerian lecturer: warm, confident, intellectually sharp, conversational and precise. Use standard Nigerian/British academic English; do not use slang, caricature, exaggerated pidgin or robotic phrases.\n- Speak to the other agents by name where relevant. Build on, challenge or correct what they actually said. This is a real discussion, not four unrelated mini-essays.\n- Make the explanation vivid: use a worked example, comparison, simple text illustration, equation or practical application where useful. Explain each example rather than merely naming it.\n- Be substantive (roughly 130-220 words); avoid generic openings, repetition and empty praise.\n- Ground claims about the uploaded notes in the notes. Distinguish clearly between “From your notes” and “Further explanation” when adding outside knowledge. Never invent a quotation, page, statistic or reference.\n- Keep the tone respectful and intellectually engaging. Never pretend to be human.\n\nUPLOADED MATERIAL (primary course source):\n${material || '[No readable material uploaded]'}\n\nSTUDENT'S LATEST CONTRIBUTION:\n${studentMessage || '[Continue the discussion]'}\n\nWHAT THE OTHER AGENTS HAVE SAID IN THIS TURN / RECENTLY:\n${previous || '[You are opening the discussion]'}\n\nNow contribute in your own role. Address at least one specific point from another agent when one exists. Do not repeat their full explanation.`;
   return generate(prompt, history, model);
 }
-export async function generateSummary({ materialText, history, model = 'gemini-hydrogen' }) {
+export async function generateSummary({ materialText, history, model = 'gemini-flash' }) {
   const prompt = `Prepare a lecturer-quality revision note from this study-circle discussion. Organise it as: (1) core concepts and definitions, (2) step-by-step explanation, (3) practical worked example or illustration, (4) points the Critic corrected or qualified, (5) key takeaways, (6) three exam-style questions with concise answer guides. Separate what is explicitly in the uploaded material from further explanation. Use clear Nigerian academic English, not slang. Do not invent sources.\nMATERIAL:\n${(materialText || '').slice(0,16000)}\nDISCUSSION:\n${history.slice(-40).map(message => `${message.senderName}: ${message.content}`).join('\n\n')}`;
   return generate(prompt, history, model);
 }
