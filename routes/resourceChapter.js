@@ -63,6 +63,15 @@ function getRequestUserId(req) {
   return user && (user._id || user.id || user.userId || user);
 }
 
+// Chapter listing/search stays public for previews, but validates a supplied
+// login token so each signed-in reader receives their own permanent unlocks.
+function optionalAuthenticate(req, res, next) {
+  const hasAuthorization = Boolean(req.headers && req.headers.authorization);
+  const hasSessionCookie = Boolean(req.cookies && (req.cookies.token || req.cookies.accessToken || req.cookies.jwt));
+  if (!hasAuthorization && !hasSessionCookie) return next();
+  return authenticate(req, res, next);
+}
+
 // OWNER CHECKING HELPER
 async function ensureOwner(req, res, next) {
   try {
@@ -179,7 +188,7 @@ router.delete("/resources/:resourceId", async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-router.get("/resources/:resourceId/chapters", async (req, res, next) => {
+router.get("/resources/:resourceId/chapters", optionalAuthenticate, async (req, res, next) => {
   try {
     const resourceId = req.params.resourceId;
     if (!isValidId(resourceId)) return res.status(400).json({ error: "Invalid resource id" });
@@ -602,7 +611,7 @@ router.put("/resources/:resourceId/chapters/reorder", async (req, res, next) => 
   } catch (err) { next(err); }
 });
 
-router.get("/resources/:resourceId/search", async (req, res, next) => {
+router.get("/resources/:resourceId/search", optionalAuthenticate, async (req, res, next) => {
   try {
     const resourceId = req.params.resourceId;
     const q = (req.query.q || "").trim();
