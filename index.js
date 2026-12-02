@@ -249,6 +249,7 @@ import broadcastsRoutes from "./routes/broadcasts.js";
 import adminRoutes from "./routes/admin.js";
 import responsesRoutes from "./routes/responses.js";
 import settingsRoutes from "./routes/settings.js";
+import intelliClassRoutes from './routes/intelliClass.js';
 import marketplaceRoutes from "./routes/marketplace.js";
 import bloggerAuthRoutes from "./routes/bloggerAuth.js";
 import offerRoutes from "./routes/offers.js";
@@ -3472,7 +3473,7 @@ app.delete("/api/progress", authenticate, async (req, res) => {
   }
 });
 
-
+app.use('/api/intelliclass', intelliClassRoutes);
 // Total registered students
 app.get("/api/users/count", async (req, res) => {
   try {
