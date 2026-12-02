@@ -6,6 +6,10 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import User from "../models/User.js";
 import ExamSet from "../models/ExamSet.js";
+import {
+  creditEarnedCash,
+  TASK_POINT_VALUE_NAIRA
+} from "./wallet.js";
 
 const router = express.Router();
 
@@ -87,18 +91,56 @@ async function creditCreatorTaskPoints(creatorId) {
     return null;
   }
 
+  let taskPointsCredited = false;
+
   try {
-    return await User.findByIdAndUpdate(
+    const creator = await User.findByIdAndUpdate(
       creatorId,
       { $inc: { points: MOCK_CREATOR_TASK_POINT_REWARD } },
       { new: true, runValidators: true }
     ).select("points creditPoints fullname email");
+
+    if (!creator) return null;
+    taskPointsCredited = true;
+
+    // Convert 16 Task Points to withdrawable cash using wallet.js's rate.
+    // At ₦0.50 per point, the withdrawable reward is ₦8.00.
+    const cashReward = Number(
+      (MOCK_CREATOR_TASK_POINT_REWARD * TASK_POINT_VALUE_NAIRA).toFixed(2)
+    );
+
+    const wallet = await creditEarnedCash(
+      creatorId,
+      cashReward,
+      "Mock test creator reward",
+      null,
+      {
+        source: "mock_test_creator_reward",
+        taskPoints: MOCK_CREATOR_TASK_POINT_REWARD,
+        pointValueNaira: TASK_POINT_VALUE_NAIRA
+      }
+    );
+
+    return {
+      ...creator.toObject(),
+      withdrawableCashReward: cashReward,
+      earnedCashBalance: Number(wallet?.earnedCashBalance || 0)
+    };
   } catch (err) {
-    console.error("Failed to award mock creator task points:", err);
+    // Reverse Task Points if the corresponding cash credit fails.
+    if (taskPointsCredited) {
+      await User.updateOne(
+        { _id: creatorId },
+        { $inc: { points: -MOCK_CREATOR_TASK_POINT_REWARD } }
+      ).catch(rollbackError => {
+        console.error("Failed to roll back mock creator Task Points:", rollbackError);
+      });
+    }
+
+    console.error("Failed to award mock creator Task Points and withdrawable cash:", err);
     return null;
   }
 }
-
 /**
  * Register student
  * POST /api/student/register
@@ -351,7 +393,9 @@ router.post(
       if (creditedCreator) {
         response.creditedTo = {
           id: creditedCreator._id,
-          taskPoints: Number(creditedCreator.points || 0)
+          taskPoints: Number(creditedCreator.points || 0),
+          withdrawableCashReward: Number(creditedCreator.withdrawableCashReward || 0),
+          earnedCashBalance: Number(creditedCreator.earnedCashBalance || 0)
         };
       } else if (creatorCreditError) {
         response.warning =
@@ -441,7 +485,9 @@ router.post(
       if (creditedCreator) {
         response.creditedTo = {
           id: creditedCreator._id,
-          taskPoints: Number(creditedCreator.points || 0)
+          taskPoints: Number(creditedCreator.points || 0),
+          withdrawableCashReward: Number(creditedCreator.withdrawableCashReward || 0),
+          earnedCashBalance: Number(creditedCreator.earnedCashBalance || 0)
         };
       } else {
         response.warning =
