@@ -2,6 +2,22 @@
 import mongoose from "mongoose";
 import Resources from "../models/Resources.js";
 import ResourceChapter from "../models/ResourceChapter.js";
+const ResourceChapterUnlockSchema = new mongoose.Schema({
+  resource: { type: mongoose.Schema.Types.ObjectId, ref: "Resources", required: true },
+  chapter: { type: mongoose.Schema.Types.ObjectId, ref: "ResourceChapter", required: true },
+  user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true }
+}, { timestamps: true });
+ResourceChapterUnlockSchema.index({ resource: 1, chapter: 1, user: 1 }, { unique: true });
+const ResourceChapterUnlock = mongoose.models.ResourceChapterUnlock ||
+  mongoose.model("ResourceChapterUnlock", ResourceChapterUnlockSchema);
+
+const FREE_CHAPTER_COUNT = 4;
+const CHAPTER_UNLOCK_COST = 20;
+
+function requestUserId(req) {
+  const user = req.user;
+  return user && (user._id || user.id || user.userId || user);
+}
 
 /**
  * Controller for resource chapters (create, read, update, delete, reorder)
@@ -85,22 +101,26 @@ export async function getBookChapters(req, res, next) {
     const skip = (page - 1) * limit;
     const sort = req.query.sort || "chapterNumber";
 
-    const [chapters, total] = await Promise.all([
-      ResourceChapter.find({ resource: resourceId })
+    const userId = requestUserId(req);
+    const [chapters, total, unlocks] = await Promise.all([
+      ResourceChapter.find({ resource: resourceId, status: "published" })
         .sort(sort)
         .skip(skip)
         .limit(limit)
         .lean(),
-      ResourceChapter.countDocuments({ resource: resourceId })
+      ResourceChapter.countDocuments({ resource: resourceId, status: "published" }),
+      userId ? ResourceChapterUnlock.find({ resource: resourceId, user: userId }).select("chapter").lean() : []
     ]);
-
-    return res.json({
-      success: true,
-      page,
-      limit,
-      total,
-      chapters
+    const unlockedIds = new Set(unlocks.map(item => String(item.chapter)));
+    const safeChapters = chapters.map(chapter => {
+      const isFree = Number(chapter.chapterNumber) <= FREE_CHAPTER_COUNT;
+      const isUnlocked = isFree || unlockedIds.has(String(chapter._id));
+      const safe = { ...chapter, locked: !isUnlocked, isUnlocked, unlockCost: isFree ? 0 : CHAPTER_UNLOCK_COST };
+      if (!isUnlocked) { delete safe.contentHtml; delete safe.content; }
+      return safe;
     });
+
+    return res.json({ success: true, page, limit, total, chapters: safeChapters });
   } catch (err) {
     next(err);
   }
@@ -115,10 +135,18 @@ export async function getChapter(req, res, next) {
     const { resourceId, chapterId } = req.params;
     if (!isValidId(resourceId) || !isValidId(chapterId)) return res.status(400).json({ error: "Invalid id(s)" });
 
-    const chapter = await ResourceChapter.findOne({ _id: chapterId, resource: resourceId }).lean();
+    const chapter = await ResourceChapter.findOne({ _id: chapterId, resource: resourceId, status: "published" }).lean();
     if (!chapter) return res.status(404).json({ error: "Chapter not found for this resource" });
+    const userId = requestUserId(req);
+    const isFree = Number(chapter.chapterNumber) <= FREE_CHAPTER_COUNT;
+    const entitlement = (!isFree && userId) ? await ResourceChapterUnlock.findOne({
+      resource: resourceId, chapter: chapterId, user: userId
+    }).select("_id").lean() : null;
+    const isUnlocked = isFree || Boolean(entitlement);
+    const safeChapter = { ...chapter, locked: !isUnlocked, isUnlocked, unlockCost: isFree ? 0 : CHAPTER_UNLOCK_COST };
+    if (!isUnlocked) { delete safeChapter.contentHtml; delete safeChapter.content; }
 
-    return res.json({ success: true, chapter });
+    return res.json({ success: true, chapter: safeChapter });
   } catch (err) {
     next(err);
   }
