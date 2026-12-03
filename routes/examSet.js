@@ -21,6 +21,7 @@ router.post("/", authenticate, async (req, res) => {
       duration,
       examType,
       examCategory,
+      institutionName = "",
       studyLevel = "",
       academicLevel = ""
     } = req.body;
@@ -50,6 +51,9 @@ router.post("/", authenticate, async (req, res) => {
     }
 
     if (examCategory === "University") {
+      if (!String(institutionName).trim()) {
+        return res.status(400).json({ error: "University name is required for University exams" });
+      }
       if (!["Undergraduate", "Postgraduate"].includes(studyLevel)) {
         return res.status(400).json({
           error: "University exams must be classified as Undergraduate or Postgraduate"
@@ -131,6 +135,7 @@ router.post("/", authenticate, async (req, res) => {
       duration: duration ? Number(duration) : 3600,
       tags: tagsArr,
       examCategory,
+      institutionName: examCategory === "University" ? String(institutionName).trim() : "",
       studyLevel: normalizedStudyLevel,
       academicLevel: normalizedAcademicLevel,
       examType: examType || "cbt",
@@ -454,12 +459,19 @@ router.put("/:id", authenticate, async (req, res) => {
       }
 
       if (update.examCategory === "University") {
-        if (!["Undergraduate", "Postgraduate"].includes(update.studyLevel)) {
+        const nextInstitution = update.institutionName ?? examSet.institutionName;
+        if (!String(nextInstitution || "").trim()) {
+          return res.status(400).json({ error: "University name is required for University exams" });
+        }
+        update.institutionName = String(nextInstitution).trim();
+        if (!["Undergraduate", "Postgraduate"].includes(update.studyLevel ?? examSet.studyLevel)) {
           return res.status(400).json({
             error: "University exams must be classified as Undergraduate or Postgraduate"
           });
         }
 
+        update.studyLevel = update.studyLevel ?? examSet.studyLevel;
+        update.academicLevel = update.academicLevel ?? examSet.academicLevel;
         if (
           update.studyLevel === "Undergraduate" &&
           !["100", "200", "300", "400", "500"].includes(String(update.academicLevel))
@@ -473,6 +485,7 @@ router.put("/:id", authenticate, async (req, res) => {
           update.academicLevel = "";
         }
       } else {
+        update.institutionName = "";
         update.studyLevel = "";
         update.academicLevel = "";
       }
