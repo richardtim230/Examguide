@@ -29,6 +29,29 @@ const ExamSetSchema = new mongoose.Schema({
     type: String
   }],
 
+  // Examination classification fields used by the uploader and API.
+  examCategory: {
+    type: String,
+    enum: ["", "University", "Polytechnic", "College", "Post-UTME", "WAEC", "NECO", "JAMB"],
+    default: "",
+    trim: true,
+    index: true
+  },
+
+  studyLevel: {
+    type: String,
+    enum: ["", "Undergraduate", "Postgraduate"],
+    default: "",
+    trim: true
+  },
+
+  academicLevel: {
+    type: String,
+    enum: ["", "100", "200", "300", "400", "500"],
+    default: "",
+    trim: true
+  },
+
   examType: {
     type: String,
     enum: ["cbt", "theory", "hybrid"],
