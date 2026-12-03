@@ -5,6 +5,7 @@ import BloggerDashboard from "../models/BloggerDashboard.js";
 import mongoose from "mongoose";
 import Faculty from "../models/Faculty.js";
 import Department from "../models/Department.js";
+import Institution from "../models/Institution.js";
 import crypto from "crypto";
 import Task from "../models/Task.js";
 import CreditTransaction from "../models/CreditTransaction.js";
@@ -113,6 +114,266 @@ router.get("/", async (req, res) => {
     res.status(500).json({ message: err.message || "Server error" });
   }
 });
+// Return the canonical institution catalogue and ensure its entries exist in MongoDB.
+// The dropdown receives database IDs; clients must never submit institution names as references.
+const NIGERIAN_INSTITUTION_NAMES = [
+  "Abia State University (ABSU)",
+  "Abubakar Tafawa Balewa University (ATBU)",
+  "Achievers University",
+  "Adamawa State University (ADSU)",
+  "Adekunle Ajasin University (AAUA)",
+  "Adeleke University",
+  "African University of Science and Technology (AUST)",
+  "Ahmadu Bello University (ABU)",
+  "Ajayi Crowther University",
+  "Akwa Ibom State University (AKSU)",
+  "Al-Hikmah University",
+  "American University of Nigeria (AUN)",
+  "Anchor University",
+  "Arthur Jarvis University",
+  "Auchi Polytechnic",
+  "Augustine University",
+  "Babcock University",
+  "Bauchi State University (BASUG)",
+  "Bayero University Kano (BUK)",
+  "Baze University",
+  "Bells University of Technology",
+  "Benson Idahosa University",
+  "Benue State University (BSU)",
+  "Bingham University",
+  "Bowen University",
+  "Caleb University",
+  "Caritas University",
+  "Chrisland University",
+  "Christopher University",
+  "Clifford University",
+  "Coal City University",
+  "College of Education, Warri",
+  "Covenant University",
+  "Crawford University",
+  "Crescent University",
+  "Cross River University of Technology (UNICROSS)",
+  "Delta State University, Abraka (DELSU)",
+  "Dennis Osadebay University",
+  "Dominican University, Ibadan",
+  "Ebonyi State University (EBSU)",
+  "Edo State University, Uzairue",
+  "Ekiti State University (EKSU)",
+  "Elizade University",
+  "Enugu State University of Science and Technology (ESUT)",
+  "Federal Polytechnic, Ado-Ekiti",
+  "Federal Polytechnic, Bauchi",
+  "Federal Polytechnic, Bida",
+  "Federal Polytechnic, Ede",
+  "Federal Polytechnic, Ilaro",
+  "Federal Polytechnic, Nekede",
+  "Federal Polytechnic, Oko",
+  "Federal University of Agriculture, Abeokuta (FUNAAB)",
+  "Federal University of Agriculture, Makurdi",
+  "Federal University of Petroleum Resources, Effurun (FUPRE)",
+  "Federal University of Technology, Akure (FUTA)",
+  "Federal University of Technology, Minna (FUTMINNA)",
+  "Federal University of Technology, Owerri (FUTO)",
+  "Federal University, Birnin Kebbi (FUBK)",
+  "Federal University, Dutse (FUD)",
+  "Federal University, Dutsin-Ma (FUDMA)",
+  "Federal University, Gashua (FUGASHUA)",
+  "Federal University, Gusau (FUGUS)",
+  "Federal University, Kashere (FUKASHERE)",
+  "Federal University, Lafia (FULAFIA)",
+  "Federal University, Lokoja (FUL)",
+  "Federal University, Otuoke (FUOTUOKE)",
+  "Federal University, Wukari (FUWUKARI)",
+  "Federal University, Ndifu-Alike (FUNAI)",
+  "Federal University of Health Sciences, Otukpo",
+  "Federal University of Health Sciences, Ila-Orangun",
+  "Federal University of Health Sciences, Azare",
+  "Federal University of Technology, Babura",
+  "Fountain University",
+  "Godfrey Okoye University",
+  "Gregory University",
+  "Hallmark University",
+  "Hezekiah University",
+  "Igbinedion University",
+  "Ignatius Ajuru University of Education (IAUE)",
+  "Imo State University (IMSU)",
+  "Joseph Ayo Babalola University",
+  "Kaduna State University (KASU)",
+  "Kano State University of Science and Technology (KUST)",
+  "Kebbi State University of Science and Technology (KSUSTA)",
+  "Kings University",
+  "Kogi State University, Kabba",
+  "Kwara State University (KWASU)",
+  "Kwararafa University",
+  "Lagos State University (LASU)",
+  "Lagos State University of Education (LASUED)",
+  "Lagos State University of Science and Technology (LASUSTECH)",
+  "Landmark University",
+  "Lead City University",
+  "Legacy University",
+  "Madonna University",
+  "McPherson University",
+  "Michael Okpara University of Agriculture, Umudike (MOUAU)",
+  "Michael and Cecilia Ibru University",
+  "Modibbo Adama University, Yola (MAU)",
+  "Mountain Top University",
+  "Nasarawa State University, Keffi (NSUK)",
+  "National Open University of Nigeria (NOUN)",
+  "Niger Delta University (NDU)",
+  "Nigerian Army University, Biu",
+  "Nigerian Defence Academy (NDA)",
+  "Nigerian Maritime University",
+  "Nnamdi Azikiwe University (UNIZIK)",
+  "Northwest University, Kano",
+  "Novena University",
+  "Obafemi Awolowo University (OAU)",
+  "Oduduwa University",
+  "Ondo State University of Medical Sciences (UNIMED)",
+  "Osun State University (UNIOSUN)",
+  "PAMO University of Medical Sciences",
+  "Pan-Atlantic University",
+  "Paul University",
+  "Plateau State University (PLASU)",
+  "Prince Abubakar Audu University (PAAU)",
+  "Redeemer's University",
+  "Renaissance University",
+  "Rhema University",
+  "Ritman University",
+  "Rivers State University (RSU)",
+  "Salem University",
+  "Skyline University Nigeria",
+  "Sokoto State University",
+  "Southwestern University",
+  "Spiritan University",
+  "Tai Solarin University of Education (TASUED)",
+  "Tansian University",
+  "Taraba State University",
+  "The Polytechnic, Ibadan",
+  "Thomas Adewumi University",
+  "University of Abuja (UNIABUJA)",
+  "University of Benin (UNIBEN)",
+  "University of Calabar (UNICAL)",
+  "University of Ibadan (UI)",
+  "University of Ilorin (UNILORIN)",
+  "University of Jos (UNIJOS)",
+  "University of Lagos (UNILAG)",
+  "University of Maiduguri (UNIMAID)",
+  "University of Medical Sciences, Ondo (UNIMED)",
+  "University of Nigeria, Nsukka (UNN)",
+  "University of Port Harcourt (UNIPORT)",
+  "University of Uyo (UNIUYO)",
+  "Usmanu Danfodiyo University, Sokoto (UDUS)",
+  "Veritas University",
+  "Wellspring University",
+  "Wesley University",
+  "Western Delta University",
+  "Yaba College of Technology (YABATECH)",
+  "Yusuf Maitama Sule University, Kano",
+  "Zamfara State University",
+  "Federal University of Technology, Babura (FUTB)",
+  "Federal University of Education, Kano",
+  "Federal University of Education, Zaria",
+  "Federal University of Education, Pankshin",
+  "Federal University of Education, Kontagora",
+  "Federal University of Education, Abeokuta",
+  "Federal University of Education, Ondo",
+  "Federal University of Education, Omoku",
+  "Federal University of Education, Bichi",
+  "Federal University of Education, Katsina",
+  "Federal University of Education, Eha-Amufu",
+  "Federal University of Education, Akoka",
+  "Federal University of Health Sciences, Ila-Orangun (FUHSI)",
+  "Federal University of Health Sciences, Azare (FUHSA)",
+  "Federal University of Health Sciences, Otukpo (FUHSO)",
+  "University of Agriculture and Environmental Sciences, Umuagwo",
+  "University of Delta, Agbor",
+  "University of Ilesa",
+  "University of Africa, Toru-Orua",
+  "University of Mkar",
+  "University of Maiduguri Teaching Hospital College of Nursing",
+  "Abia State Polytechnic",
+  "Abraham Adesanya Polytechnic",
+  "Akwa Ibom State Polytechnic",
+  "Benue State Polytechnic",
+  "D.S. Adegbenro ICT Polytechnic",
+  "Delta State Polytechnic, Otefe-Oghara",
+  "Delta State Polytechnic, Ogwashi-Uku",
+  "Edo State Polytechnic, Usen",
+  "Gateway ICT Polytechnic, Saapade",
+  "Hassan Usman Katsina Polytechnic",
+  "Hussaini Adamu Federal Polytechnic",
+  "Institute of Management and Technology, Enugu (IMT)",
+  "Jigawa State Polytechnic",
+  "Kaduna Polytechnic",
+  "Kano State Polytechnic",
+  "Kogi State Polytechnic",
+  "Lagos State Polytechnic (legacy name)",
+  "Moshood Abiola Polytechnic (MAPOLY)",
+  "Niger State Polytechnic",
+  "Nuhu Bamalli Polytechnic",
+  "Offa Polytechnic",
+  "Osun State Polytechnic, Iree",
+  "Plateau State Polytechnic",
+  "Ramat Polytechnic, Maiduguri",
+  "Rivers State Polytechnic",
+  "The Polytechnic, Ile-Ife",
+  "Umaru Ali Shinkafi Polytechnic",
+  " Waziri Umaru Federal Polytechnic, Birnin Kebbi",
+  "Federal College of Education, Abeokuta",
+  "Federal College of Education, Akoka",
+  "Federal College of Education, Asaba",
+  "Federal College of Education, Eha-Amufu",
+  "Federal College of Education, Kano",
+  "Federal College of Education, Kontagora",
+  "Federal College of Education, Okene",
+  "Federal College of Education, Omoku",
+  "Federal College of Education, Pankshin",
+  "Federal College of Education, Zaria",
+  "Adeyemi College of Education",
+  "Alvan Ikoku Federal University of Education",
+  "Emmanuel Alayande University of Education",
+  "College of Education, Agbor",
+  "College of Education, Ikere-Ekiti",
+  "College of Education, Minna",
+  "College of Education, Oro",
+  "College of Education, Zing",
+  "Federal College of Education (Technical), Akoka",
+  "Federal College of Education (Technical), Bichi",
+  "Federal College of Education (Technical), Gombe",
+  "Federal College of Education (Technical), Gusau",
+  "Federal College of Education (Technical), Omoku",
+  "Federal College of Education (Technical), Potiskum",
+  "Federal College of Education (Technical), Umunze"
+];
+router.get("/institutions", authenticate, async (req, res) => {
+  try {
+    const operations = NIGERIAN_INSTITUTION_NAMES.map(name => ({
+      updateOne: {
+        filter: { name },
+        update: { $setOnInsert: { name } },
+        upsert: true
+      }
+    }));
+    try {
+      await Institution.bulkWrite(operations, { ordered: false });
+    } catch (seedError) {
+      // Duplicate-key races can occur if two users load the catalogue simultaneously.
+      if (seedError?.code !== 11000 && !seedError?.writeErrors?.every(e => e.code === 11000)) throw seedError;
+    }
+    const institutions = await Institution.find({})
+      .select("name abbreviation slug")
+      .sort({ name: 1 })
+      .lean();
+    res.json({ success: true, institutions: institutions.map(item => ({
+      _id: String(item._id), id: String(item._id), name: item.name,
+      abbreviation: item.abbreviation || "", slug: item.slug || ""
+    })) });
+  } catch (err) {
+    console.error("GET /api/users/institutions error:", err);
+    res.status(500).json({ success: false, message: "Failed to load institutions" });
+  }
+});
+
 router.put("/profile", authenticate, async (req, res) => {
   try {
     const userId = req.user?.id;
@@ -133,7 +394,6 @@ router.put("/profile", authenticate, async (req, res) => {
     const allowedFields = [
       "fullname",
       "phone",
-      "studentId",
       "religion",
       "level",
       "location",
@@ -144,6 +404,28 @@ router.put("/profile", authenticate, async (req, res) => {
     for (const field of allowedFields) {
       if (updates[field] !== undefined) {
         user[field] = updates[field];
+      }
+    }
+    // A student ID may be assigned once, but a previously assigned ID is immutable.
+    if (updates.studentId !== undefined) {
+      const requestedStudentId = String(updates.studentId || "").trim();
+      const existingStudentId = String(user.studentId || "").trim();
+      if (existingStudentId && requestedStudentId && requestedStudentId !== existingStudentId) {
+        return res.status(403).json({
+          success: false,
+          code: "STUDENT_ID_LOCKED",
+          message: "Your student ID has already been assigned and cannot be changed or regenerated."
+        });
+      }
+      if (existingStudentId && !requestedStudentId) {
+        return res.status(403).json({
+          success: false,
+          code: "STUDENT_ID_LOCKED",
+          message: "Your assigned student ID cannot be removed."
+        });
+      }
+      if (!existingStudentId && requestedStudentId) {
+        user.studentId = requestedStudentId;
       }
     }
     if (updates.faculty !== undefined) {
@@ -255,7 +537,14 @@ router.put("/profile", authenticate, async (req, res) => {
           message: "A valid institution ID is required"
         });
       }
-      user.institution = new mongoose.Types.ObjectId(value);
+      const institution = await Institution.findById(value).select("_id name");
+      if (!institution) {
+        return res.status(400).json({
+          success: false,
+          message: "The selected institution was not found. Please choose an institution from the list."
+        });
+      }
+      user.institution = institution._id;
     }
     if (updates.program !== undefined) {
       if (typeof updates.program !== "string") {
@@ -282,10 +571,13 @@ router.put("/profile", authenticate, async (req, res) => {
       (typeof updatedUser.department === "string"
         ? updatedUser.department
         : "");
-    result.institution =
-      updatedUser.institution?.name ||
-      updatedUser.institution?._id?.toString() ||
-      "";
+    result.institution = updatedUser.institution
+      ? {
+          _id: String(updatedUser.institution._id),
+          id: String(updatedUser.institution._id),
+          name: updatedUser.institution.name || ""
+        }
+      : null;
     res.json({
       success: true,
       message: "Profile updated successfully",
