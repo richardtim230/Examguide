@@ -14,7 +14,16 @@ const router = express.Router();
  */
 router.post("/", authenticate, async (req, res) => {
   try {
-    const { subject, title, accessCode, duration, examType } = req.body;
+    const {
+      subject,
+      title,
+      accessCode,
+      duration,
+      examType,
+      examCategory,
+      studyLevel = "",
+      academicLevel = ""
+    } = req.body;
     let { tags } = req.body;
 
     if (!subject || !title || !accessCode) {
@@ -22,6 +31,56 @@ router.post("/", authenticate, async (req, res) => {
         error: "Missing required fields"
       });
     }
+
+    // Validate the examination classification sent by the uploader.
+    const allowedCategories = [
+      "University",
+      "Polytechnic",
+      "College",
+      "Post-UTME",
+      "WAEC",
+      "NECO",
+      "JAMB"
+    ];
+
+    if (!allowedCategories.includes(examCategory)) {
+      return res.status(400).json({
+        error: "A valid examCategory is required"
+      });
+    }
+
+    if (examCategory === "University") {
+      if (!["Undergraduate", "Postgraduate"].includes(studyLevel)) {
+        return res.status(400).json({
+          error: "University exams must be classified as Undergraduate or Postgraduate"
+        });
+      }
+
+      if (
+        studyLevel === "Undergraduate" &&
+        !["100", "200", "300", "400", "500"].includes(String(academicLevel))
+      ) {
+        return res.status(400).json({
+          error: "Undergraduate exams must have an academicLevel from 100 to 500"
+        });
+      }
+
+      if (studyLevel === "Postgraduate" && academicLevel) {
+        return res.status(400).json({
+          error: "Postgraduate exams must not have an undergraduate academicLevel"
+        });
+      }
+    } else if (studyLevel || academicLevel) {
+      return res.status(400).json({
+        error: "studyLevel and academicLevel are only applicable to University exams"
+      });
+    }
+
+    const normalizedStudyLevel = examCategory === "University" ? studyLevel : "";
+    const normalizedAcademicLevel =
+      examCategory === "University" && studyLevel === "Undergraduate"
+        ? String(academicLevel)
+        : "";
 
     let tagsArr = [];
 
@@ -34,9 +93,20 @@ router.post("/", authenticate, async (req, res) => {
         .filter(Boolean);
     }
 
-    if (tagsArr.length === 0) {
-      tagsArr = ["university"];
+    // Add classification tags for compatibility with existing tag-based filters.
+    const classificationTags = [
+      `exam-category:${examCategory.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`
+    ];
+
+    if (normalizedStudyLevel) {
+      classificationTags.push(`study-level:${normalizedStudyLevel.toLowerCase()}`);
     }
+
+    if (normalizedAcademicLevel) {
+      classificationTags.push(`academic-level:${normalizedAcademicLevel}`);
+    }
+
+    tagsArr = [...new Set([...tagsArr, ...classificationTags])];
 
     const existing = await ExamSet.findOne({ accessCode });
 
@@ -60,6 +130,9 @@ router.post("/", authenticate, async (req, res) => {
       accessCode: accessCode.trim(),
       duration: duration ? Number(duration) : 3600,
       tags: tagsArr,
+      examCategory,
+      studyLevel: normalizedStudyLevel,
+      academicLevel: normalizedAcademicLevel,
       examType: examType || "cbt",
       createdBy
     });
@@ -362,6 +435,69 @@ router.put("/:id", authenticate, async (req, res) => {
         .split(",")
         .map(t => t.trim())
         .filter(Boolean);
+    }
+
+    // Keep classification fields consistent when an existing set is edited.
+    if (update.examCategory !== undefined) {
+      const allowedCategories = [
+        "University",
+        "Polytechnic",
+        "College",
+        "Post-UTME",
+        "WAEC",
+        "NECO",
+        "JAMB"
+      ];
+
+      if (!allowedCategories.includes(update.examCategory)) {
+        return res.status(400).json({ error: "Invalid examCategory" });
+      }
+
+      if (update.examCategory === "University") {
+        if (!["Undergraduate", "Postgraduate"].includes(update.studyLevel)) {
+          return res.status(400).json({
+            error: "University exams must be classified as Undergraduate or Postgraduate"
+          });
+        }
+
+        if (
+          update.studyLevel === "Undergraduate" &&
+          !["100", "200", "300", "400", "500"].includes(String(update.academicLevel))
+        ) {
+          return res.status(400).json({
+            error: "Undergraduate exams must have an academicLevel from 100 to 500"
+          });
+        }
+
+        if (update.studyLevel === "Postgraduate") {
+          update.academicLevel = "";
+        }
+      } else {
+        update.studyLevel = "";
+        update.academicLevel = "";
+      }
+
+      const nextTags = Array.isArray(update.tags)
+        ? update.tags
+        : [...(examSet.tags || [])];
+
+      const retainedTags = nextTags.filter(
+        tag => !/^(exam-category|study-level|academic-level):/.test(String(tag))
+      );
+
+      retainedTags.push(
+        `exam-category:${update.examCategory.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`
+      );
+
+      if (update.studyLevel) {
+        retainedTags.push(`study-level:${update.studyLevel.toLowerCase()}`);
+      }
+
+      if (update.academicLevel) {
+        retainedTags.push(`academic-level:${update.academicLevel}`);
+      }
+
+      update.tags = [...new Set(retainedTags)];
     }
 
     const updatedSet = await ExamSet.findByIdAndUpdate(
