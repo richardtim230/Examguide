@@ -38,6 +38,13 @@ const ExamSetSchema = new mongoose.Schema({
     index: true
   },
 
+  institutionName: {
+    type: String,
+    trim: true,
+    default: "",
+    index: true
+  },
+
   studyLevel: {
     type: String,
     enum: ["", "Undergraduate", "Postgraduate"],
