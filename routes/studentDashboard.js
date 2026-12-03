@@ -328,7 +328,7 @@ router.get("/courses/:courseId/live-sessions", authenticate, isStudent, async (r
 
     // Verify student is enrolled in this course
     const lecturer = await User.findOne(
-      { "courses._id": courseId },
+      { role: "tutor", students: studentId, "courses._id": courseId },
       "courses"
     );
 
@@ -357,34 +357,16 @@ router.get("/courses/:courseId/live-sessions", authenticate, isStudent, async (r
 router.get("/courses/catalog", authenticate, isStudent, async (req, res) => {
   try {
     const studentId = req.user.id;
-
-    const lecturers = await User.find(
-      { "courses.0": { $exists: true } }, 
-      "fullname title courses"
-    );
-
+    const tutors = await User.find({ role: "tutor", students: studentId, "courses.0": { $exists: true } }, "fullname courses").lean();
     const catalog = [];
-
-    lecturers.forEach(lecturer => {
-      lecturer.courses.forEach(course => {
-        const isEnrolled = course.students.some(sId => sId.toString() === studentId);
-        
-        catalog.push({
-          _id: course._id,
-          code: course.code,
-          title: course.title,
-          desc: course.description,
-          level: course.level,
-          lecturer: lecturer.fullname || "Unknown Lecturer",
-          enrolled: isEnrolled
-        });
-      });
-    });
-
-    res.json({ catalog });
+    tutors.forEach(tutor => (tutor.courses || []).forEach(course => {
+      const enrolled = (course.students || []).some(id => String(id) === String(studentId));
+      catalog.push({ _id: course._id, code: course.code, title: course.title, desc: course.description, level: course.level, lecturer: tutor.fullname || "Tutor", enrolled, tutorId: tutor._id });
+    }));
+    return res.json({ catalog, message: "Courses are shown only from tutors who have approved your request." });
   } catch (e) {
     console.error("Fetch course catalog error:", e);
-    res.status(500).json({ message: "Server error", error: e.message });
+    return res.status(500).json({ message: "Server error", error: e.message });
   }
 });
 
@@ -397,7 +379,7 @@ router.get("/courses/enrolled", authenticate, isStudent, async (req, res) => {
     const studentId = req.user.id;
     
     const lecturers = await User.find(
-      { "courses.students": studentId },
+      { role: "tutor", students: studentId, "courses.students": studentId },
       "fullname courses"
     );
 
@@ -434,8 +416,13 @@ router.post("/courses/:courseId/enroll", authenticate, isStudent, async (req, re
     const { courseId } = req.params;
     const studentId = req.user.id;
 
+    const approvedTutor = await User.findOne({ role: "tutor", students: studentId, "courses._id": courseId }).select("_id");
+    if (!approvedTutor) {
+      return res.status(403).json({ message: "You can only enrol in courses offered by a tutor who has approved your request." });
+    }
+
     const updatedLecturer = await User.findOneAndUpdate(
-      { "courses._id": courseId },
+      { _id: approvedTutor._id, "courses._id": courseId },
       { $addToSet: { "courses.$.students": studentId } },
       { new: true }
     );
@@ -463,7 +450,7 @@ router.get("/courses/:courseId/workspace", authenticate, isStudent, async (req, 
     const studentId = req.user.id;
 
     const lecturer = await User.findOne(
-      { "courses._id": courseId },
+      { role: "tutor", students: studentId, "courses._id": courseId },
       "fullname email courses exams"
     );
 
@@ -547,7 +534,7 @@ router.get("/courses/:courseId/resources", authenticate, isStudent, async (req, 
     const studentId = req.user.id;
 
     const lecturer = await User.findOne(
-      { "courses._id": courseId },
+      { role: "tutor", students: studentId, "courses._id": courseId },
       "courses"
     );
 

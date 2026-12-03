@@ -340,198 +340,158 @@ router.get("/me", authenticate, authorizeRole("tutor"), async (req, res) => {
   res.json(user);
 });
 
-/* ============ Request a Tutor =============== */
+/* ============ Tutor request lifecycle =============== */
 
-// Student requests a tutor
+// Student sends a persistent request to a tutor.
 router.post("/request", authenticate, async (req, res) => {
   try {
     const { tutorId, message } = req.body || {};
     const studentId = req.user?.id;
-
     if (!studentId) return res.status(401).json({ success: false, message: "Authentication required." });
-    if (!tutorId || !mongoose.Types.ObjectId.isValid(tutorId)) {
-      return res.status(400).json({ success: false, message: "A valid tutor ID is required." });
-    }
-    if (String(tutorId) === String(studentId)) {
-      return res.status(400).json({ success: false, message: "You cannot request yourself as a tutor." });
-    }
-    if (message !== undefined && (typeof message !== "string" || message.trim().length > 1500)) {
-      return res.status(400).json({ success: false, message: "Message must be text and no longer than 1500 characters." });
-    }
+    if (!tutorId || !mongoose.Types.ObjectId.isValid(tutorId)) return res.status(400).json({ success: false, message: "A valid tutor ID is required." });
+    if (String(tutorId) === String(studentId)) return res.status(400).json({ success: false, message: "You cannot request yourself as a tutor." });
+    if (message !== undefined && (typeof message !== "string" || message.trim().length > 1500)) return res.status(400).json({ success: false, message: "Message must be text and no longer than 1500 characters." });
 
-    const tutor = await User.findOne({
-      _id: tutorId, role: "tutor", approved: true, active: true, status: "active"
-    }).select("_id fullname");
+    const [tutor, student] = await Promise.all([
+      User.findOne({ _id: tutorId, role: "tutor", approved: true, active: true, status: "active" }).select("_id fullname students"),
+      User.findById(studentId).select("fullname username role")
+    ]);
     if (!tutor) return res.status(404).json({ success: false, message: "Tutor not found or not available." });
+    if (!student || !["student", undefined, null].includes(student.role)) return res.status(403).json({ success: false, message: "Only student accounts can request a tutor." });
+    if ((tutor.students || []).some(id => String(id) === String(studentId))) return res.status(409).json({ success: false, message: "This tutor has already approved you." });
 
     const existingRequest = await Notification.findOne({
-      recipient: tutorId, type: "tutor_request", "data.student": studentId, read: false
+      recipient: tutorId, type: "tutor_request", "data.student": studentId, "data.status": "pending"
     }).select("_id");
-    if (existingRequest) {
-      return res.status(409).json({
-        success: false,
-        message: "You already have a pending request for this tutor.",
-        requestId: existingRequest._id
-      });
-    }
+    if (existingRequest) return res.status(409).json({ success: false, message: "You already have a pending request for this tutor.", requestId: existingRequest._id });
 
-    const student = await User.findById(studentId).select("fullname username");
-    const studentDisplay = student?.fullname || student?.username || "A student";
-    const title = `Tutor request from ${studentDisplay}`;
+    const studentDisplay = student.fullname || student.username || "A student";
     const notification = await Notification.create({
-      recipient: tutorId, title, type: "tutor_request",
-      message: message?.trim() || `${title}: Please check the request.`,
+      recipient: tutorId,
+      title: `Tutor request from ${studentDisplay}`,
+      type: "tutor_request",
+      message: message?.trim() || `Tutor request from ${studentDisplay}`,
       data: { type: "tutor_request", student: studentId, status: "pending" },
-      read: false, createdAt: new Date()
+      read: false,
+      createdAt: new Date()
     });
-
-    return res.status(201).json({
-      success: true, message: "Tutor request sent successfully.",
-      requestId: notification._id, status: "pending"
-    });
+    return res.status(201).json({ success: true, message: "Tutor request sent successfully.", requestId: notification._id, status: "pending" });
   } catch (error) {
     console.error("Tutor request error:", error);
     return res.status(500).json({ success: false, message: "Unable to send tutor request." });
   }
 });
 
-/**
- * FEATURE-RICH STUDENTS ENDPOINTS
- * - Returns students with status: 'active' or 'pending'
- * - Returns requestId (Notification ID) if pending, lastSession, metadata
- */
+// Student's authoritative request history (not browser localStorage).
+router.get("/my-requests", authenticate, async (req, res) => {
+  try {
+    const studentId = req.user?.id;
+    if (!studentId) return res.status(401).json({ success: false, message: "Authentication required." });
+    const requests = await Notification.find({ type: "tutor_request", "data.student": studentId })
+      .sort({ createdAt: -1 }).lean();
+    const tutorIds = [...new Set(requests.map(r => String(r.recipient)).filter(id => mongoose.Types.ObjectId.isValid(id)))];
+    const tutors = await User.find({ _id: { $in: tutorIds } }).select("fullname username specialties department institution").lean();
+    const tutorMap = new Map(tutors.map(t => [String(t._id), t]));
+    return res.json({ requests: requests.map(r => {
+      const tutor = tutorMap.get(String(r.recipient)) || {};
+      return {
+        id: String(r._id), requestId: r._id, tutorId: String(r.recipient),
+        tutorName: tutor.fullname || tutor.username || "Tutor",
+        subject: Array.isArray(tutor.specialties) ? (tutor.specialties[0] || "Academic support") : "Academic support",
+        status: r.data?.status || (r.data?.accepted === true ? "accepted" : r.data?.accepted === false ? "rejected" : "pending"),
+        message: r.message || "", createdAt: r.createdAt || r._id.getTimestamp()
+      };
+    }) });
+  } catch (error) {
+    console.error("Fetch student tutor requests error:", error);
+    return res.status(500).json({ success: false, message: "Unable to load tutor requests." });
+  }
+});
+
+// Tutor sees only explicitly approved students and current pending requests.
 router.get("/students", authenticate, authorizeRole("tutor"), async (req, res) => {
-  // Get sessions (active students)
-  const sessionStudentIds = (await Session.find({ tutor: req.user.id }).distinct("student")).map(String);
-  // Get all unread tutor-requests (pending requests)
-  const pendingRequests = await Notification.find({ recipient: req.user.id, type: "tutor_request", read: false });
-  const requestedStudentIds = pendingRequests.map(n => String(n.data?.student)).filter(id => mongoose.Types.ObjectId.isValid(id));
-  const allIdsSet = new Set([...sessionStudentIds, ...requestedStudentIds]);
-  const allIds = Array.from(allIdsSet);
-
-  // Find all students in either group
-  const studentsRaw = await User.find({ _id: { $in: allIds }, role: "student" }).select("-password -emailVerificationToken");
-
-  // Get last session data per student (if any)
-  const sessionMap = {};
-  const sessions = await Session.find({
-    tutor: req.user.id,
-    student: { $in: allIds }
-  }).sort({ date: -1 });
-  sessions.forEach(sess => {
-    const id = String(sess.student);
-    if (!sessionMap[id]) sessionMap[id] = sess;
-  });
-
-  // Compose enhanced response
-  const students = studentsRaw.map(stud => {
-    const sid = String(stud._id);
-    if (sessionStudentIds.includes(sid)) {
+  try {
+    const tutor = await User.findById(req.user.id).select("students").lean();
+    const approvedIds = (tutor?.students || []).map(String);
+    const pendingRequests = await Notification.find({
+      recipient: req.user.id, type: "tutor_request", "data.status": "pending"
+    }).sort({ createdAt: -1 }).lean();
+    const pendingIds = pendingRequests.map(n => String(n.data?.student)).filter(id => mongoose.Types.ObjectId.isValid(id));
+    const allIds = [...new Set([...approvedIds, ...pendingIds])];
+    const studentsRaw = await User.find({ _id: { $in: allIds }, role: "student" })
+      .select("fullname username studentId level email faculty department active createdAt").lean();
+    const sessions = await Session.find({ tutor: req.user.id, student: { $in: allIds } }).sort({ date: -1 }).lean();
+    const sessionMap = new Map();
+    sessions.forEach(session => { const id = String(session.student); if (!sessionMap.has(id)) sessionMap.set(id, session); });
+    const pendingMap = new Map(pendingRequests.map(n => [String(n.data?.student), n]));
+    const students = studentsRaw.map(stud => {
+      const id = String(stud._id);
+      const approved = approvedIds.includes(id);
+      const note = pendingMap.get(id);
+      const session = sessionMap.get(id);
       return {
-        ...stud.toObject(),
-        status: "active",
-        lastSession: sessionMap[sid]?.date,
-        meta: sessionMap[sid] ? {
-          subject: sessionMap[sid].subject,
-          level: sessionMap[sid].level,
-        } : {},
+        ...stud,
+        status: approved ? "active" : "pending",
+        requestId: note?._id || null,
+        requestMessage: note?.message || "",
+        lastSession: session?.date || null,
+        meta: session ? { subject: session.subject, level: session.level } : {}
       };
-    } else {
-      const note = pendingRequests.find(n => String(n.data?.student) === sid);
-      return {
-        ...stud.toObject(),
-        status: "pending",
-        requestId: note?._id,
-        meta: note?.data || {},
-      };
-    }
-  });
-  res.json(students);
+    });
+    return res.json(students);
+  } catch (error) {
+    console.error("Get tutor students error:", error);
+    return res.status(500).json({ success: false, message: "Unable to load students." });
+  }
 });
 
-/* =============== Accept/Reject Student Request (New Endpoints) =============== */
-
-// Accept student request: marks notification as read, optionally creates "welcome" session, message, and notifies student
+/* =============== Approve / Decline Student Request =============== */
 router.post("/accept-student", authenticate, authorizeRole("tutor"), async (req, res) => {
-  const { studentId, note } = req.body || {};
-  if (!studentId || !mongoose.Types.ObjectId.isValid(studentId)) return res.status(400).json({ success: false, message: "A valid studentId is required." });
-  if (note !== undefined && (typeof note !== "string" || note.trim().length > 1500)) return res.status(400).json({ success: false, message: "Note must be text and no longer than 1500 characters." });
+  try {
+    const { studentId, note } = req.body || {};
+    if (!studentId || !mongoose.Types.ObjectId.isValid(studentId)) return res.status(400).json({ success: false, message: "A valid studentId is required." });
+    if (note !== undefined && (typeof note !== "string" || note.trim().length > 1500)) return res.status(400).json({ success: false, message: "Note must be text and no longer than 1500 characters." });
+    const notif = await Notification.findOneAndUpdate(
+      { recipient: req.user.id, "data.student": studentId, type: "tutor_request", "data.status": "pending" },
+      { $set: { read: true, "data.accepted": true, "data.status": "accepted", "data.respondedAt": new Date() } },
+      { new: true }
+    );
+    if (!notif) return res.status(404).json({ success: false, message: "Pending tutor request not found." });
 
-  // Find and mark notification as read
-  const notif = await Notification.findOneAndUpdate(
-    { recipient: req.user.id, "data.student": studentId, type: "tutor_request", read: false },
-    { $set: { read: true, "data.accepted": true, "data.status": "accepted" } }
-  );
-  if (!notif) return res.status(404).json({ success: false, message: "Pending tutor request not found." });
-
-  // Upsert a session if one doesn't exist
-  let latestSession = await Session.findOne({ tutor: req.user.id, student: studentId });
-  if (!latestSession) {
-    latestSession = await Session.create({
-      tutor: req.user.id,
-      student: studentId,
-      title: "Welcome/Onboarding",
-      date: new Date(),
-      status: "Active",
-      subject: "Introductory Session"
-    });
-  }
-
-  // Send notification and/or message to student
-  if (notif) {
-    await Notification.create({
-      recipient: studentId,
-      title: "Tutor request accepted",
-      type: "tutor_request_response",
-      message: note ? `Tutor's message: "${note}"` : "You have been accepted by the tutor!",
-      data: { accepted: true, tutor: req.user.id, session: latestSession._id },
-      read: false,
-      createdAt: new Date(),
-    });
-    // Optionally, send a chat message
-    if (note) {
-      // Find or create chat
-      let existingChat = await Chat.findOne({ participants: { $all: [req.user.id, studentId] } });
-      if (!existingChat) {
-        existingChat = await Chat.create({ participants: [req.user.id, studentId] });
-      }
-      await Message.create({
-        chat: existingChat._id,
-        from: req.user.id,
-        to: studentId,
-        text: note,
-        createdAt: new Date()
-      });
+    // This relationship is the source of truth for My Students and course access.
+    await User.updateOne({ _id: req.user.id, role: "tutor" }, { $addToSet: { students: studentId } });
+    let latestSession = await Session.findOne({ tutor: req.user.id, student: studentId });
+    if (!latestSession) latestSession = await Session.create({ tutor: req.user.id, student: studentId, title: "Welcome/Onboarding", date: new Date(), status: "Active", subject: "Introductory Session" });
+    await Notification.create({ recipient: studentId, title: "Tutor request accepted", type: "tutor_request_response", message: note?.trim() || "Your tutor request has been accepted.", data: { accepted: true, status: "accepted", tutor: req.user.id, request: notif._id, session: latestSession._id }, read: false, createdAt: new Date() });
+    if (note?.trim()) {
+      let chat = await Chat.findOne({ participants: { $all: [req.user.id, studentId] } });
+      if (!chat) chat = await Chat.create({ participants: [req.user.id, studentId] });
+      await Message.create({ chat: chat._id, from: req.user.id, to: studentId, text: note.trim(), createdAt: new Date() });
     }
+    return res.json({ success: true, message: "Student approved and notified." });
+  } catch (error) {
+    console.error("Accept tutor request error:", error);
+    return res.status(500).json({ success: false, message: "Unable to approve student request." });
   }
-  res.json({ success: true, message: "Student accepted and notified." });
 });
 
-// Reject student request: marks notification as read, notifies student with reason
 router.post("/reject-student", authenticate, authorizeRole("tutor"), async (req, res) => {
-  const { studentId, note } = req.body || {};
-  if (!studentId || !mongoose.Types.ObjectId.isValid(studentId)) return res.status(400).json({ success: false, message: "A valid studentId is required." });
-  if (note !== undefined && (typeof note !== "string" || note.trim().length > 1500)) return res.status(400).json({ success: false, message: "Note must be text and no longer than 1500 characters." });
-
-  // Find and mark notification as read & rejected
-  const notif = await Notification.findOneAndUpdate(
-    { recipient: req.user.id, "data.student": studentId, type: "tutor_request", read: false },
-    { $set: { read: true, "data.accepted": false, "data.status": "rejected" } }
-  );
-  if (!notif) return res.status(404).json({ success: false, message: "Pending tutor request not found." });
-
-  // Notify student with feedback
-  await Notification.create({
-    recipient: studentId,
-    title: "Tutor request rejected",
-    type: "tutor_request_response",
-    message: note ? `Tutor's message: "${note}"` : "Your tutor request was rejected.",
-    data: { accepted: false, tutor: req.user.id },
-    read: false,
-    createdAt: new Date(),
-  });
-
-  res.json({ success: true, message: "Request rejected, student notified." });
+  try {
+    const { studentId, note } = req.body || {};
+    if (!studentId || !mongoose.Types.ObjectId.isValid(studentId)) return res.status(400).json({ success: false, message: "A valid studentId is required." });
+    if (note !== undefined && (typeof note !== "string" || note.trim().length > 1500)) return res.status(400).json({ success: false, message: "Note must be text and no longer than 1500 characters." });
+    const notif = await Notification.findOneAndUpdate(
+      { recipient: req.user.id, "data.student": studentId, type: "tutor_request", "data.status": "pending" },
+      { $set: { read: true, "data.accepted": false, "data.status": "rejected", "data.respondedAt": new Date() } },
+      { new: true }
+    );
+    if (!notif) return res.status(404).json({ success: false, message: "Pending tutor request not found." });
+    await Notification.create({ recipient: studentId, title: "Tutor request declined", type: "tutor_request_response", message: note?.trim() || "Your tutor request was declined.", data: { accepted: false, status: "rejected", tutor: req.user.id, request: notif._id }, read: false, createdAt: new Date() });
+    return res.json({ success: true, message: "Request declined and student notified." });
+  } catch (error) {
+    console.error("Reject tutor request error:", error);
+    return res.status(500).json({ success: false, message: "Unable to decline student request." });
+  }
 });
 
 /* ============ Assignments CRUD =============== */
