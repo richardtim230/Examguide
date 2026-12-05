@@ -210,6 +210,19 @@ router.patch("/complete", authenticate, async (req, res) => {
                 const post = await Post.findOne({ _id: articleId, status: "Published", rewardEnabled: true });
                 if (!post) return res.status(404).json({ error: "Article not found" });
 
+                const readingTask = await Task.findOne({ user: user._id, action: "read_post", targetModel: "Post", target: post._id }).sort({ createdAt: -1 });
+                if (!readingTask || !readingTask.startedAt) {
+                    return res.status(400).json({ error: "Start this article from your earning task before completing it." });
+                }
+                if (readingTask.expiresAt && new Date(readingTask.expiresAt) <= new Date()) {
+                    return res.status(410).json({ error: "This daily reading task has expired." });
+                }
+                const requiredSeconds = Math.max(15, Number(readingTask.meta?.requiredSeconds) || 120);
+                const elapsedSeconds = Math.floor((Date.now() - new Date(readingTask.startedAt).getTime()) / 1000);
+                if (elapsedSeconds < requiredSeconds) {
+                    return res.status(400).json({ error: `Keep reading for ${requiredSeconds - elapsedSeconds} more seconds.` });
+                }
+
                 if ((user.completedArticles || []).some(p => String(p) === String(post._id))) {
                     return res.json({
                         success: true,
@@ -246,6 +259,8 @@ router.patch("/complete", authenticate, async (req, res) => {
                     referenceId: String(post._id),
                     by: String(user._id)
                 });
+                await User.updateOne({ _id: user._id }, { $addToSet: { completedArticles: post._id } });
+                await Task.updateOne({ _id: readingTask._id }, { $set: { status: "done", verificationStatus: "verified", rewardGranted: true, completedAt: new Date(), "completionData.duration": elapsedSeconds } });
 
                 return res.json({
                     success: true,
