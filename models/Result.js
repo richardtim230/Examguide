@@ -9,6 +9,8 @@ const ResultSchema = new mongoose.Schema({
   type: { type: String },            // "practice", "mock", "exam", etc.
   answers: { type: Map, of: String, default: {} },
   score: { type: Number, required: true },
+  totalQuestions: { type: Number, default: 0 },
+  percentage: { type: Number, default: null },
   timeTaken: { type: Number, required: true },
   questions: { type: Array, default: [] },
   submittedAt: { type: Date, default: Date.now }
