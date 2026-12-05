@@ -326,10 +326,16 @@ router.post("/auto-allocate", authenticate, async (req, res) => {
         });
       }
 
-      const post = await Post.findById(postId).lean();
+      const post = await Post.findOne({ _id: postId, status: "Published", rewardEnabled: true }).lean();
       if (!post) {
-        return res.status(404).json({ success: false, message: "Article not found" });
+        return res.status(404).json({ success: false, message: "Article not found or not reward-enabled" });
       }
+      const readingTask = await Task.findOne({ user: userId, action: "read_post", targetModel: "Post", target: postId }).sort({ createdAt: -1 });
+      if (!readingTask || !readingTask.startedAt) return res.status(400).json({ success: false, message: "Start this article from the earning page first." });
+      if (readingTask.expiresAt && new Date(readingTask.expiresAt) <= new Date()) return res.status(410).json({ success: false, message: "This daily reading task has expired." });
+      const requiredSeconds = Math.max(15, Number(readingTask.meta?.requiredSeconds) || 120);
+      const elapsedSeconds = Math.floor((Date.now() - new Date(readingTask.startedAt).getTime()) / 1000);
+      if (elapsedSeconds < requiredSeconds) return res.status(400).json({ success: false, remainingSeconds: requiredSeconds - elapsedSeconds, message: `Keep reading for ${requiredSeconds - elapsedSeconds} more seconds.` });
 
       // Backend security validation for points
       let verifiedPoints = post.rewardPoints || 20;
@@ -355,6 +361,8 @@ router.post("/auto-allocate", authenticate, async (req, res) => {
         by: String(userId),
         referenceId: postId
       });
+      await User.updateOne({ _id: userId }, { $addToSet: { completedArticles: postId } });
+      await Task.updateOne({ _id: readingTask._id }, { $set: { status: "done", verificationStatus: "verified", rewardGranted: true, completedAt: new Date(), "completionData.duration": elapsedSeconds } });
 
       return res.json({
         success: true,
@@ -458,7 +466,7 @@ router.post("/auto-allocate", authenticate, async (req, res) => {
     // CASE 5: Daily Login Task
     // -------------------------------------------------------------
     if (taskId === "daily_login") {
-      const today = new Date().toISOString().split("T")[0];
+      const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Lagos", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
       const todayTask = (user.dailyTasks || []).find(d => d.date === today);
 
       if (todayTask?.done?.includes("daily_login")) {
@@ -518,6 +526,72 @@ router.post("/auto-allocate", authenticate, async (req, res) => {
 });
 
 
+// Start a server-tracked article-reading task.
+router.post("/reading/start", authenticate, async (req, res) => {
+  try {
+    const { postId, requiredSeconds = 120 } = req.body || {};
+    if (!postId || !/^[0-9a-fA-F]{24}$/.test(String(postId))) return res.status(400).json({ success: false, message: "A valid postId is required." });
+    const post = await Post.findOne({ _id: postId, status: "Published", rewardEnabled: true }).lean();
+    if (!post) return res.status(404).json({ success: false, message: "This article is not eligible for a reading reward." });
+    const existingReward = await User.findOne({ _id: req.user.id, "rewardHistory.key": `article:${postId}` }).select("_id").lean();
+    if (existingReward) return res.json({ success: true, alreadyCompleted: true, message: "This article has already been rewarded." });
+    const seconds = Math.max(15, Math.min(1800, Number(requiredSeconds) || 120));
+    const now = new Date();
+    const lagosDate = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Lagos", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+    const dayEnd = new Date(`${lagosDate}T23:59:59.999+01:00`);
+    let task = await Task.findOne({ user: req.user.id, action: "read_post", targetModel: "Post", target: postId, status: { $nin: ["done", "cancelled", "overdue"] }, $or: [{ expiresAt: { $exists: false } }, { expiresAt: null }, { expiresAt: { $gt: now } }] });
+    if (!task) {
+      task = await Task.create({
+        user: req.user.id, activityType: "reading", action: "read_post", targetModel: "Post", target: postId,
+        title: `Read: ${post.title || "Article"}`, points: Number(post.rewardPoints) || 20,
+        status: "active", verificationStatus: "pending", source: "system",
+        startedAt: now, expiresAt: dayEnd,
+        meta: { key: `article:${postId}`, requiredSeconds: seconds }
+      });
+    } else if (!task.startedAt) {
+      task.startedAt = new Date();
+      task.meta = { ...(task.meta || {}), requiredSeconds: seconds };
+      await task.save();
+    }
+    return res.json({ success: true, taskId: task._id, requiredSeconds: seconds, startedAt: task.startedAt });
+  } catch (err) {
+    console.error("Reading task start error:", err);
+    return res.status(500).json({ success: false, message: "Could not start reading task." });
+  }
+});
+
+// Complete the article task after the server-side reading duration has elapsed.
+router.post("/reading/complete", authenticate, async (req, res) => {
+  try {
+    const { postId } = req.body || {};
+    if (!postId || !/^[0-9a-fA-F]{24}$/.test(String(postId))) return res.status(400).json({ success: false, message: "A valid postId is required." });
+    const post = await Post.findOne({ _id: postId, status: "Published", rewardEnabled: true }).lean();
+    if (!post) return res.status(404).json({ success: false, message: "Article not found or not reward-enabled." });
+    const task = await Task.findOne({ user: req.user.id, action: "read_post", targetModel: "Post", target: postId }).sort({ createdAt: -1 });
+    if (!task || !task.startedAt) return res.status(400).json({ success: false, message: "Start this reading task from the earning page first." });
+    if (task.expiresAt && new Date(task.expiresAt) <= new Date()) return res.status(410).json({ success: false, message: "This daily reading task has expired. A new task may be assigned tomorrow." });
+    if (task.status === "done" || task.rewardGranted) return res.json({ success: true, alreadyCompleted: true, message: "This article has already been rewarded." });
+    const requiredSeconds = Math.max(15, Number(task.meta?.requiredSeconds) || 120);
+    const elapsedSeconds = Math.floor((Date.now() - new Date(task.startedAt).getTime()) / 1000);
+    if (elapsedSeconds < requiredSeconds) return res.status(400).json({ success: false, remainingSeconds: requiredSeconds - elapsedSeconds, message: `Keep reading for ${requiredSeconds - elapsedSeconds} more seconds.` });
+    let points = Number(post.rewardPoints) || 20;
+    if (post.category === "Academics") points = Math.max(points, 30);
+    if (post.category === "Opportunities") points = Math.max(points, 25);
+    if (post.category === "Scholarships") points = Math.max(points, 35);
+    if (post.category === "Tips & Hacks") points = Math.max(points, 20);
+    const updatedUser = await awardTaskPoints(req.user.id, points, {
+      key: `article:${postId}`, type: "reading", title: `Read: ${post.title || "Article"}`,
+      referenceId: String(postId), by: String(req.user.id)
+    });
+    await User.updateOne({ _id: req.user.id }, { $addToSet: { completedArticles: postId } });
+    await Task.updateOne({ _id: task._id, user: req.user.id }, { $set: { status: "done", verificationStatus: "verified", rewardGranted: true, completedAt: new Date(), "completionData.duration": elapsedSeconds } });
+    return res.json({ success: true, pointsAwarded: points, totalPoints: updatedUser.points, message: "Article completed and reward credited." });
+  } catch (err) {
+    console.error("Reading task completion error:", err);
+    return res.status(500).json({ success: false, message: "Could not complete reading task." });
+  }
+});
+
     router.get("/user/:id", authenticate, async (req, res) => {
     try {
         if (req.user.id !== req.params.id && req.user.role !== "admin") {
@@ -531,18 +605,15 @@ router.post("/auto-allocate", authenticate, async (req, res) => {
         const manualTasks = await Task.find({
             user: user._id,
             ...(status && { status }),
-            ...(activityType && { activityType })
+            ...(activityType && { activityType }),
+            $or: [{ expiresAt: { $exists: false } }, { expiresAt: null }, { expiresAt: { $gt: new Date() } }]
         }).lean();
 
         const generatedTasks = [];
         const completedArticles = new Set((user.completedArticles || []).map(String));
-        const completedRewards = new Set([
-            ...(user.rewardHistory?.reading || []).map(r => r.postId || r.key),
-            ...(user.rewardHistory?.practiced || []).map(r => r.key),
-            ...(user.rewardHistory?.bonus || []).map(r => r.key)
-        ]);
-
-        const today = new Date().toISOString().split("T")[0];
+        const rewardEntries = Array.isArray(user.rewardHistory) ? user.rewardHistory : [];
+        const completedRewards = new Set(rewardEntries.flatMap(r => [r?.key, r?.referenceId].filter(Boolean).map(String)));
+        const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Lagos", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
         const todayTask = (user.dailyTasks || []).find(d => d.date === today);
         const completedToday = new Set(todayTask?.done || []);
 
@@ -577,7 +648,7 @@ router.post("/auto-allocate", authenticate, async (req, res) => {
             });
         }
 
-        if ((user.totalReferrals || 0) < 1) {
+        if ((user.totalReferrals || 0) < 1 && !completedRewards.has("refer_friend")) {
             generatedTasks.push({
                 _id: "refer_friend",
                 title: "Invite your first friend",
@@ -620,7 +691,7 @@ router.post("/auto-allocate", authenticate, async (req, res) => {
                     key: `article:${post._id}`,
                     postId: post._id,
                     readTime: post.minimumReadTime || 60,
-                    url: `/campus-news-update?id=${post._id}`
+                    url: `/blog-details.html?id=${post._id}`
                 }
             });
         }
@@ -728,14 +799,26 @@ const filtered = merged.filter(task => {
 if (
     user.dailyTaskPool &&
     user.dailyTaskPool.date === today &&
-    Array.isArray(user.dailyTaskPool.tasks) &&
-    user.dailyTaskPool.tasks.length
+    Array.isArray(user.dailyTaskPool.tasks)
 ) {
-    return res.json(user.dailyTaskPool.tasks);
+    const activePool = user.dailyTaskPool.tasks.filter(task => {
+        const key = String(task.meta?.key || task._id || "");
+        if (["done", "cancelled", "overdue"].includes(String(task.status || "").toLowerCase())) return false;
+        if (key && (completedRewards.has(key) || completedRewards.has(`task:${key}`))) return false;
+        if (String(task._id) === "daily_login" && completedToday.has("daily_login")) return false;
+        return true;
+    }).slice(0, 5);
+    if (activePool.length !== user.dailyTaskPool.tasks.length) {
+        await User.findByIdAndUpdate(user._id, { $set: { "dailyTaskPool.tasks": activePool } });
+    }
+    return res.json(activePool);
 }
 
 // First request today: create today's task list
-const todaysTasks = filtered.slice(0, 10);
+const todaysTasks = filtered
+    .filter(task => task.status !== "done" && task.status !== "cancelled")
+    .slice(0, 5)
+    .map(task => ({ ...task, expiresAt: new Date(`${today}T23:59:59.999+01:00`) }));
 
 // Save it
 await User.findByIdAndUpdate(user._id, {

@@ -3,6 +3,9 @@
 import express from "express";
 import ExamReport from "../models/ExamReport.js";
 import ExamSet from "../models/ExamSet.js";
+import User from "../models/User.js";
+import CbtQuestion from "../models/CbtQuestion.js";
+import { awardTaskPoints } from "../utils/awardTaskPoints.js";
 import { authenticateToken } from "../middleware/authenticate.js";
 
 const router = express.Router();
@@ -121,9 +124,42 @@ router.post("/", authenticateToken, async (req, res) => {
       console.error("Could not update ExamSet attempt summary:", summaryErr);
     }
 
+    // If this CBT was one of today's assigned earning tasks, credit it immediately.
+    let taskReward = null;
+    try {
+      const ownerId = req.user?.id || req.user?._id;
+      const user = await User.findById(ownerId);
+      const rewardExamSet = await ExamSet.findById(examSetId).lean();
+      const lagosToday = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Lagos", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+      const assignedToday = user?.dailyTaskPool?.date === lagosToday && Array.isArray(user.dailyTaskPool.tasks)
+        ? user.dailyTaskPool.tasks.find(item => String(item._id) === `quiz_${examSetId}` || item.meta?.key === `quiz:${examSetId}`)
+        : null;
+      const isCbt = String(rewardExamSet?.examType || examType || "").toLowerCase() === "cbt";
+      if (user && assignedToday && isCbt) {
+        const questionCount = await CbtQuestion.countDocuments({ examSet: examSetId });
+        const points = Math.min(100, questionCount || 0);
+        if (points > 0) {
+          assignedToday.status = "done";
+          user.markModified("dailyTaskPool");
+          await user.save();
+          const updatedUser = await awardTaskPoints(user._id, points, {
+            key: `quiz:${examSetId}`,
+            type: "quiz",
+            title: `Completed ${rewardExamSet?.subject || subject || "CBT"}`,
+            referenceId: String(examSetId),
+            by: String(user._id)
+          });
+          taskReward = { pointsAwarded: points, totalPoints: updatedUser.points };
+        }
+      }
+    } catch (rewardError) {
+      console.error("CBT task reward could not be processed:", rewardError);
+    }
+
     res.status(201).json({
       message: "Report saved successfully",
-      report
+      report,
+      taskReward
     });
   } catch (e) {
     console.error("Error saving report:", e);

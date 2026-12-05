@@ -12,6 +12,7 @@ import jwt from "jsonwebtoken";
 import { avatarUpload } from "../middleware/upload.js";
 import ReadAccess from "../models/ReadAccess.js";
 import CreditTransaction from "../models/CreditTransaction.js";
+import { awardTaskPoints } from "../utils/awardTaskPoints.js";
 
 export async function authenticate(req, res, next) {
   try {
@@ -1147,7 +1148,7 @@ router.post("/:id/progress", authenticate, async (req, res) => {
     const resourceId = req.params.id;
     if (!isValidId(resourceId)) return res.status(400).json({ error: "Invalid resource id" });
 
-    const resource = await Resources.findById(resourceId).select("uploader").lean();
+    const resource = await Resources.findById(resourceId).select("uploader pages level title").lean();
     if (!resource) {
       return res.status(404).json({ error: "Resource not found" });
     }
@@ -1165,6 +1166,10 @@ router.post("/:id/progress", authenticate, async (req, res) => {
     }
 
     const { chapterId, page } = req.body;
+    const totalPages = Math.max(0, Number(resource.pages) || 0);
+    const requestedPage = Math.max(1, Math.floor(Number(page) || 1));
+    if (totalPages > 0 && requestedPage > totalPages) return res.status(400).json({ error: "Page number exceeds the resource length." });
+    const previousProgress = await Progress.findOne({ resource: resourceId, user: req.user._id }).lean();
 
     if (chapterId) {
       if (!isValidId(chapterId)) {
@@ -1185,7 +1190,7 @@ router.post("/:id/progress", authenticate, async (req, res) => {
       { resource: resourceId, user: req.user._id },
       {
         chapter: chapterId || null,
-        page: Number(page) || 1,
+        page: requestedPage,
         updatedAt: new Date()
       },
       { new: true, upsert: true, setDefaultsOnInsert: true }
@@ -1195,7 +1200,32 @@ router.post("/:id/progress", authenticate, async (req, res) => {
       .populate("chapter", "chapterNumber title")
       .lean();
 
-    res.json({ success: true, progress: populated });
+    let taskReward = null;
+    const reachedFinalPage = totalPages > 0 && requestedPage >= totalPages && (Number(previousProgress?.page) || 0) >= totalPages - 1;
+    if (reachedFinalPage) {
+      const user = await User.findById(req.user._id);
+      const lagosToday = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Lagos", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+      const assigned = user?.dailyTaskPool?.date === lagosToday && Array.isArray(user.dailyTaskPool.tasks)
+        ? user.dailyTaskPool.tasks.find(item => String(item._id) === `resource_${resourceId}` || item.meta?.key === `resource:${resourceId}`)
+        : null;
+      if (user && assigned) {
+        let points = 25;
+        if (resource.level && String(resource.level) === String(user.level)) points += 10;
+        assigned.status = "done";
+        user.markModified("dailyTaskPool");
+        await user.save();
+        const updatedUser = await awardTaskPoints(user._id, points, {
+          key: `resource:${resourceId}`,
+          type: "resource",
+          title: `Studied ${resource.title || "Resource"}`,
+          referenceId: String(resourceId),
+          by: String(user._id)
+        });
+        taskReward = { pointsAwarded: points, totalPoints: updatedUser.points };
+      }
+    }
+
+    res.json({ success: true, progress: populated, taskReward });
   } catch (err) {
     console.error("Save progress error:", err);
     res.status(500).json({ error: "Failed to update reading progress" });

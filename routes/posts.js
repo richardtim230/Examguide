@@ -1,6 +1,7 @@
 import express from "express";
 import Post from "../models/Post.js";
 import User from "../models/User.js";
+import Task from "../models/Task.js";
 import mongoose from "mongoose";
 import { authenticate, authorizeRole } from "../middleware/authenticate.js";
 import sendBlogNotification from '../utils/sendBlogNotification.js';
@@ -128,7 +129,7 @@ router.post(
         try {
             const { postId } = req.params;
 
-            const post = await Post.findById(postId);
+            const post = await Post.findOne({ _id: postId, status: "Published", rewardEnabled: true });
 
             if (!post) {
                 return res.status(404).json({
@@ -136,25 +137,11 @@ router.post(
                 });
             }
 
-            let points = 2;
-
-            switch (post.category) {
-                case "Academics":
-                    points = 5;
-                    break;
-
-                case "Opportunities":
-                    points = 5;
-                    break;
-
-                case "Tips & Hacks":
-                    points = 4;
-                    break;
-
-                case "Campus Life":
-                    points = 3;
-                    break;
-            }
+            let points = Number(post.rewardPoints) || 20;
+            if (post.category === "Academics") points = Math.max(points, 30);
+            if (post.category === "Opportunities") points = Math.max(points, 25);
+            if (post.category === "Scholarships") points = Math.max(points, 35);
+            if (post.category === "Tips & Hacks") points = Math.max(points, 20);
 
             const user = await User.findById(req.user.id);
 
@@ -163,6 +150,13 @@ router.post(
                     error: "User not found"
                 });
             }
+
+            const readingTask = await Task.findOne({ user: user._id, action: "read_post", targetModel: "Post", target: post._id }).sort({ createdAt: -1 });
+            if (!readingTask || !readingTask.startedAt) return res.status(400).json({ error: "Start this article from your earning task first." });
+            if (readingTask.expiresAt && new Date(readingTask.expiresAt) <= new Date()) return res.status(410).json({ error: "This daily reading task has expired." });
+            const requiredSeconds = Math.max(15, Number(readingTask.meta?.requiredSeconds) || 120);
+            const elapsedSeconds = Math.floor((Date.now() - new Date(readingTask.startedAt).getTime()) / 1000);
+            if (elapsedSeconds < requiredSeconds) return res.status(400).json({ error: `Keep reading for ${requiredSeconds - elapsedSeconds} more seconds.` });
 
             if (!user.completedArticles) {
                 user.completedArticles = [];
@@ -182,10 +176,12 @@ router.post(
 const updatedUser = await awardTaskPoints(user, points, {
   key: `article:${post._id}`,
   type: 'reading',
-  reason: `Completed article: ${post.title || post._id}`,
-  by: String(req.user.id),
-  arrayName: 'reading' // placing article rewards in reading array helps the history mapper
+  title: `Read: ${post.title || post._id}`,
+  referenceId: String(post._id),
+  by: String(req.user.id)
 });
+await User.updateOne({ _id: user._id }, { $addToSet: { completedArticles: post._id } });
+await Task.updateOne({ _id: readingTask._id }, { $set: { status: "done", verificationStatus: "verified", rewardGranted: true, completedAt: new Date(), "completionData.duration": elapsedSeconds } });
 return res.json({
     success: true,
     pointsAwarded: points,
