@@ -1342,15 +1342,39 @@ router.get("/exam-sets/:examSetId/submissions", authenticate, isLecturer, async 
       .sort({ submittedAt: -1 }) // Newest submissions first
       .lean();
 
-    // 4. Map the data into the exact format expected by the submissions.html frontend
-    const submissions = results.map(r => ({
-      _id: r._id,
-      studentName: r.user ? (r.user.fullname || r.user.username || "Anonymous") : "Unknown Student",
-      matric: r.user ? (r.user.studentId || r.user.matricNumber || "N/A") : "N/A",
-      score: r.score || 0,
-      timeTaken: Math.round((r.timeTaken || 0) / 60), // Assuming DB stores seconds, UI expects mins. Remove "/ 60" if DB is already in minutes.
-      submittedAt: r.submittedAt
-    }));
+    // 4. Convert raw correct-answer counts into percentages for the report UI.
+    // Older records may not have totalQuestions/percentage, so use their saved
+    // question snapshot first and the exam set question count as a fallback.
+    const examQuestionCount = Array.isArray(questionSet.questions)
+      ? questionSet.questions.length
+      : 0;
+
+    const submissions = results.map(r => {
+      const totalQuestions = Number(r.totalQuestions) > 0
+        ? Number(r.totalQuestions)
+        : (Array.isArray(r.questions) && r.questions.length > 0
+            ? r.questions.length
+            : examQuestionCount);
+      const rawScore = Number(r.score) || 0;
+      const calculatedPercentage = totalQuestions > 0
+        ? Math.round((rawScore / totalQuestions) * 10000) / 100
+        : 0;
+      const percentage = Number.isFinite(Number(r.percentage)) && r.percentage !== null
+        ? Number(r.percentage)
+        : calculatedPercentage;
+
+      return {
+        _id: r._id,
+        studentName: r.user ? (r.user.fullname || r.user.username || "Anonymous") : "Unknown Student",
+        matric: r.user ? (r.user.studentId || r.user.matricNumber || "N/A") : "N/A",
+        score: percentage,
+        rawScore,
+        totalQuestions,
+        percentage,
+        timeTaken: Math.round((r.timeTaken || 0) / 60),
+        submittedAt: r.submittedAt
+      };
+    });
 
     res.json({
       count: submissions.length,

@@ -13,6 +13,17 @@ const normalizeText = (str) => {
   return String(str).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
 };
 
+// Scores are stored as raw correct answers; percentage is calculated from the
+// number of questions in the submitted question snapshot.
+const getScoreDetails = (score, questions) => {
+  const totalQuestions = Array.isArray(questions) ? questions.length : 0;
+  const rawScore = Number.isFinite(Number(score)) ? Number(score) : 0;
+  const percentage = totalQuestions > 0
+    ? Math.round((rawScore / totalQuestions) * 10000) / 100
+    : null;
+  return { rawScore, totalQuestions, percentage };
+};
+
 // Get all student results (admin only) — with pagination
 router.get("/", authenticate, authorizeRole("admin", "superadmin"), async (req, res) => {
   try {
@@ -82,12 +93,15 @@ router.get("/user/:userId", authenticate, async (req, res) => {
 router.post("/", authenticate, async (req, res) => {
   try {
     const { examSet, answers, score, timeTaken, questions } = req.body;
+    const scoreDetails = getScoreDetails(score, questions);
 
     // Prevent duplicate results for same user/examSet
     let result = await Result.findOne({ user: req.user.id, examSet });
     if (result) {
       result.answers = answers;
-      result.score = score;
+      result.score = scoreDetails.rawScore;
+      result.totalQuestions = scoreDetails.totalQuestions;
+      result.percentage = scoreDetails.percentage;
       result.timeTaken = timeTaken;
       result.questions = questions;
       result.submittedAt = new Date();
@@ -100,7 +114,9 @@ router.post("/", authenticate, async (req, res) => {
       user: req.user.id,
       examSet,
       answers,
-      score,
+      score: scoreDetails.rawScore,
+      totalQuestions: scoreDetails.totalQuestions,
+      percentage: scoreDetails.percentage,
       timeTaken,
       questions,
       submittedAt: new Date()
@@ -286,12 +302,15 @@ router.get("/:sessionId/review", authenticate, async (req, res) => {
 router.post("/practice", authenticate, async (req, res) => {
   try {
     const { answers, score, timeTaken, questions, subject, year, courseCode } = req.body;
+    const scoreDetails = getScoreDetails(score, questions);
     
     // Modernized instantiation using standard "new" keyword syntax
     const result = new Result({
       user: new mongoose.Types.ObjectId(req.user.id),
       answers,
-      score,
+      score: scoreDetails.rawScore,
+      totalQuestions: scoreDetails.totalQuestions,
+      percentage: scoreDetails.percentage,
       timeTaken,
       questions,
       subject,
