@@ -3,163 +3,72 @@ import { randomUUID } from "crypto";
 import { creditEarnedCash, TASK_POINT_VALUE_NAIRA } from "../routes/wallet.js";
 
 export const awardTaskPoints = async (user, points, opts = {}) => {
-    console.log("awardTaskPoints called");
+    const userId = user?._id || user;
+    if (!userId) throw new Error("User not found when awarding points");
 
-    let userDoc = user;
-    try {
-        if (user && user._id) {
-            userDoc = await User.findById(user._id);
-        }
-    } catch (err) {
-        console.warn("Could not reload user in awardTaskPoints:", err);
-    }
+    const p = Math.max(0, Math.floor(Number(points) || 0));
+    if (!p) return await User.findById(userId);
 
-    if (!userDoc) {
-        throw new Error("User not found when awarding points");
-    }
-
-    console.log("Before:", {
-        points: userDoc?.points,
-        creditPoints: userDoc?.creditPoints,
-        rewardHistory: Array.isArray(userDoc.rewardHistory) ? userDoc.rewardHistory.length : typeof userDoc.rewardHistory
-    });
-
-    const p = Math.max(0, Number(points) || 0);
-
-    if (!Array.isArray(userDoc.rewardHistory)) {
-        const old = userDoc.rewardHistory || {};
+    // Migrate legacy reward-history objects before applying the atomic update.
+    let current = await User.findById(userId);
+    if (!current) throw new Error("User not found when awarding points");
+    if (!Array.isArray(current.rewardHistory)) {
+        const old = current.rewardHistory || {};
         const migrated = [];
-
-        (old.practiced || []).forEach(x => {
-            migrated.push({
-                key: x.key,
-                type: "task",
-                title: "",
-                points: x.points,
-                date: x.date
-            });
-        });
-
-        (old.reading || []).forEach(x => {
-            migrated.push({
-                key: x.postId,
-                type: "reading",
-                title: "",
-                points: x.points,
-                date: x.date,
-                referenceId: x.postId
-            });
-        });
-
-        (old.bonus || []).forEach(x => {
-            migrated.push({
-                key: `bonus:${Date.now()}`,
-                type: "bonus",
-                title: x.reason,
-                points: x.points,
-                date: x.date,
-                by: x.by
-            });
-        });
-
-        (old.admin || []).forEach(x => {
-            migrated.push({
-                key: `admin:${Date.now()}`,
-                type: "admin",
-                title: x.reason,
-                points: x.points,
-                date: x.date,
-                by: x.by
-            });
-        });
-
-        (old.referrals || []).forEach(x => {
-            migrated.push({
-                key: `referral:${x.referredUser}`,
-                type: "referral",
-                title: "Referral Bonus",
-                points: x.points,
-                date: x.date,
-                referenceId: String(x.referredUser)
-            });
-        });
-
-        userDoc.rewardHistory = migrated;
-        userDoc.markModified("rewardHistory");
+        (old.practiced || []).forEach(x => migrated.push({ key: x.key, type: "task", title: "", points: x.points, date: x.date }));
+        (old.reading || []).forEach(x => migrated.push({ key: x.postId || x.key, type: "reading", title: "", points: x.points, date: x.date, referenceId: x.postId }));
+        (old.bonus || []).forEach(x => migrated.push({ key: `legacy:bonus:${x._id || randomUUID()}`, type: "bonus", title: x.reason || "", points: x.points, date: x.date, by: x.by }));
+        (old.admin || []).forEach(x => migrated.push({ key: `legacy:admin:${x._id || randomUUID()}`, type: "admin", title: x.reason || "", points: x.points, date: x.date, by: x.by }));
+        (old.referrals || []).forEach(x => migrated.push({ key: `referral:${x.referredUser}`, type: "referral", title: "Referral Bonus", points: x.points, date: x.date, referenceId: String(x.referredUser) }));
+        current.rewardHistory = migrated;
+        current.markModified("rewardHistory");
+        await current.save();
     }
 
-    if (opts.key || opts.referenceId) {
-        const exists = (userDoc.rewardHistory || []).some(item => {
-            if (opts.key && item.key && String(item.key) === String(opts.key)) return true;
-            if (opts.referenceId && item.referenceId && String(item.referenceId) === String(opts.referenceId)) return true;
-            return false;
-        });
+    const key = opts.key ? String(opts.key) : null;
+    const referenceId = opts.referenceId ? String(opts.referenceId) : null;
+    const duplicateFilter = [];
+    if (key) duplicateFilter.push({ "rewardHistory.key": key });
+    if (referenceId) duplicateFilter.push({ "rewardHistory.referenceId": referenceId });
 
-        if (exists) {
-            console.log("Reward key/referenceId already exists in history. Skipping save.");
-            return userDoc;
-        }
-    }
-
-    // Split points: half to creditPoints, half to points.
-    // Use integer split so total remains exactly p.
     const creditHalf = Math.floor(p / 2);
     const pointsHalf = p - creditHalf;
-
-    userDoc.creditPoints = (userDoc.creditPoints || 0) + creditHalf;
-    userDoc.points = (userDoc.points || 0) + pointsHalf;
-        
-    if (!Array.isArray(userDoc.rewardHistory)) {
-        userDoc.rewardHistory = [];
-    }
-
-    // Include split breakdown in reward history entry for clarity
-    userDoc.rewardHistory.push({
-        key: opts.key || null,
+    const entry = {
+        key,
         type: opts.type || "task",
         title: opts.title || "",
         points: p,
         date: new Date(),
         by: opts.by || null,
-        referenceId: opts.referenceId || null,
-        creditSplit: creditHalf,
-        pointsSplit: pointsHalf
-    });
+        referenceId
+    };
 
-    userDoc.markModified("rewardHistory");
+    const filter = { _id: userId };
+    if (duplicateFilter.length) filter.$nor = duplicateFilter;
 
-    // Only the task/reward points added to User.points become withdrawable.
-    // The separate creditPoints half remains platform-use-only.
+    const updatedUser = await User.findOneAndUpdate(
+        filter,
+        {
+            $inc: { creditPoints: creditHalf, points: pointsHalf },
+            $push: { rewardHistory: entry }
+        },
+        { new: true, runValidators: true }
+    );
+
+    // A missing result means another request already committed this reward.
+    if (!updatedUser) return await User.findById(userId);
+
+    // Wallet credits use the same stable reference, so retries cannot credit twice.
     if (pointsHalf > 0 && TASK_POINT_VALUE_NAIRA > 0) {
         const cashAmount = Math.round(pointsHalf * TASK_POINT_VALUE_NAIRA * 100) / 100;
-        const stableKey = opts.key || opts.referenceId || randomUUID();
-        const earningReference = `TASK-POINTS-${String(userDoc._id)}-${String(stableKey)}`;
-
-        await creditEarnedCash(
-            userDoc._id,
-            cashAmount,
+        const stableKey = key || referenceId || randomUUID();
+        const earningReference = `TASK-POINTS-${String(userId)}-${stableKey}`;
+        await creditEarnedCash(userId, cashAmount,
             opts.title ? `Task reward: ${opts.title}` : "Approved task-point reward",
             earningReference,
-            {
-                source: "task_points",
-                taskPoints: pointsHalf,
-                pointValueNaira: TASK_POINT_VALUE_NAIRA,
-                rewardKey: opts.key || null,
-                rewardType: opts.type || "task"
-            }
+            { source: "task_points", taskPoints: pointsHalf, pointValueNaira: TASK_POINT_VALUE_NAIRA, rewardKey: key, rewardType: opts.type || "task" }
         );
     }
 
-    console.log("Saving user...");
-    await userDoc.save();
-    console.log("Saved.");
-    console.log("After:", {
-        pointsAdded: pointsHalf,
-        creditPointsAdded: creditHalf,
-        points: userDoc.points,
-        creditPoints: userDoc.creditPoints,
-        rewardHistory: userDoc.rewardHistory.length
-    });
-
-    return userDoc;
+    return updatedUser;
 };
