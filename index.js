@@ -3637,6 +3637,39 @@ app.use("/api", postsRoutes);
 app.use("/api/exam-reports", examReportsRouter);
 app.use("/api/ai-practice", aiPracticeRoutes);
 app.use("/api/studypadi/ai", studypadiAiRoutes);
+// Public, minimal exam metadata endpoint used only to render share-card previews.
+// It deliberately does not return the access code, questions, answers, owner, or private data.
+app.get("/api/public/exam-preview", async (req, res) => {
+  try {
+    const accessCode = String(req.query.accessCode || "").trim();
+    if (!accessCode || accessCode.length > 100) {
+      return res.status(400).json({ message: "A valid access code is required." });
+    }
+
+    const ExamSet = mongoose.model("ExamSet");
+    const exam = await ExamSet.findOne({ accessCode })
+      .select("subject title duration examCategory institutionName studyLevel academicLevel examType")
+      .lean();
+
+    if (!exam) return res.status(404).json({ message: "Exam not found." });
+
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      subject: String(exam.subject || "").trim(),
+      title: String(exam.title || "").trim(),
+      duration: Number(exam.duration) || 0,
+      examCategory: String(exam.examCategory || "").trim(),
+      institutionName: String(exam.institutionName || "").trim(),
+      studyLevel: String(exam.studyLevel || "").trim(),
+      academicLevel: String(exam.academicLevel || "").trim(),
+      examType: String(exam.examType || "cbt").toLowerCase()
+    });
+  } catch (error) {
+    console.error("Public exam preview lookup error:", error);
+    return res.status(500).json({ message: "Unable to load exam preview." });
+  }
+});
+
 app.use("/api/exam-set", examSetRoutes);
 app.use("/api/cbt-questions", cbtQuestionsRoutes);
 app.use("/api/theory-answers", theoryAnswersRoutes);
