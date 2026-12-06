@@ -712,96 +712,110 @@ app.post("/api/auth/change-password", authenticate, async (req, res) => {
 // ============ DYNAMIC OG META TAGS FOR MOCK EXAMS ============
 app.get('/tutor/mock', async (req, res) => {
     try {
-        const { accessCode, courseCode } = req.query;
-        
-        // Read your HTML template
-        let html = fs.readFileSync('./tutor/mock.html', 'utf8');
-        
-        // Default meta tags (fallback)
-        let title = "OAU ExamGuard | Exam Access";
-        let description = "Join OAU students for mock tests, past questions, blogging, and a safe student marketplace. Your exam, our priority.";
-        let imageUrl = "https://res.cloudinary.com/da7o22rnq/image/upload/v1766033098/editor-uploads/hqkaws7fzstlyyuamlxf.png";
-        let canonicalUrl = `https://oau.examguard.com.ng/tutor/mock`;
+        const accessCode = String(req.query.accessCode || '').trim();
+        const requestedCourseCode = String(req.query.courseCode || req.query.examCode || '').trim();
 
-        // If exam parameters exist, fetch and customize
-        if (accessCode && courseCode) {
+        // Serve the existing page unchanged; only its server-rendered metadata is customized.
+        let html = fs.readFileSync('./tutor/mock.html', 'utf8');
+
+        const defaultTitle = 'ExamCompass | Mock Exams';
+        const defaultDescription = 'Prepare with structured mock examinations on ExamCompass. Review exam details and practise with confidence.';
+        const defaultImage = 'https://res.cloudinary.com/da7o22rnq/image/upload/v1766033098/editor-uploads/hqkaws7fzstlyyuamlxf.png';
+        const canonicalUrl = `${String(FRONTEND_ORIGIN).replace(/\/+$/, '')}/tutor/mock`;
+
+        let title = defaultTitle;
+        let description = defaultDescription;
+        let imageUrl = defaultImage;
+
+        // accessCode is used only for the server-side lookup. It is never placed in
+        // canonical/Open Graph URLs or social metadata.
+        if (accessCode) {
             try {
-                // Import ExamSet model
                 const ExamSet = mongoose.model('ExamSet');
-                const examInfo = await ExamSet.findOne({ accessCode });
-                
+                const examInfo = await ExamSet.findOne({ accessCode }).select(
+                    'subject title duration examCategory institutionName studyLevel academicLevel examType'
+                ).lean();
+
                 if (examInfo) {
-                    const totalQuestions = examInfo.totalQuestions || examInfo.questions?.length || 0;
-                    const duration = examInfo.duration ? Math.round(examInfo.duration / 60) : 'Not specified';
-                    const examType = examInfo.examType || 'Mock Test';
-                    
-                    title = `${courseCode} Mock Exam | OAU ExamGuard`;
-                    description = `Access the ${courseCode} mock exam with ${totalQuestions} questions. Duration: ${duration} mins. Only 8 credits required. ${examType} format. Join OAU students now!`;
-                    
-                    // Generate Cloudinary dynamic image with text overlays
-                    imageUrl = generateCloudinaryOGImage(courseCode, totalQuestions, examType);
-                    canonicalUrl = `https://oau.examguard.com.ng/tutor/mock?accessCode=${encodeURIComponent(accessCode)}&courseCode=${encodeURIComponent(courseCode)}`;
+                    const examName = String(
+                        examInfo.title || examInfo.subject || requestedCourseCode || 'Mock Exam'
+                    ).trim();
+                    const subject = String(examInfo.subject || '').trim();
+                    const institution = String(examInfo.institutionName || '').trim();
+                    const category = String(examInfo.examCategory || '').trim();
+                    const level = String(examInfo.academicLevel || examInfo.studyLevel || '').trim();
+                    const durationSeconds = Number(examInfo.duration);
+                    const durationMinutes = Number.isFinite(durationSeconds) && durationSeconds > 0
+                        ? Math.max(1, Math.round(durationSeconds / 60))
+                        : null;
+
+                    const rawType = String(examInfo.examType || 'cbt').toLowerCase();
+                    const typeLabels = {
+                        cbt: 'Multiple-choice CBT',
+                        theory: 'Theory examination',
+                        hybrid: 'Hybrid examination'
+                    };
+                    const typeLabel = typeLabels[rawType] || 'Mock examination';
+
+                    const contextParts = [category, institution, level].filter(Boolean);
+                    const context = contextParts.length ? ` ${contextParts.join(' · ')}` : '';
+                    const durationText = durationMinutes
+                        ? ` Duration: ${durationMinutes} minutes.`
+                        : '';
+
+                    title = `${examName} Mock Exam | ExamCompass`;
+                    description = `Prepare for ${subject || examName} with the ${typeLabel.toLowerCase()} on ExamCompass.${context ? ` Exam details:${context}.` : ''}${durationText} Access the practice exam and test your readiness.`;
+                    imageUrl = generateCloudinaryOGImage(
+                        subject || examName,
+                        durationMinutes ? `${durationMinutes} MINUTES` : 'MOCK EXAM',
+                        typeLabel
+                    );
                 }
-            } catch (err) {
-                console.error('Error fetching exam info for OG tags:', err);
-                // Use defaults if fetch fails
+            } catch (lookupError) {
+                console.error('Error fetching exam information for social preview:', lookupError);
+                // Keep safe ExamCompass defaults if the exam lookup is unavailable.
             }
         }
 
-        // Replace meta tags in HTML
-        html = html.replace(
-            /<title id="page-title">.*?<\/title>/,
-            `<title id="page-title">${escapeHtml(title)}</title>`
-        );
-        
-        html = html.replace(
-            /id="page-description" content="[^"]*"/,
-            `id="page-description" content="${escapeHtml(description)}"`
-        );
-        
-        html = html.replace(
-            /id="og-title" \/>/,
-            `id="og-title" />`
-        ).replace(
-            /property="og:title" content="[^"]*"/,
-            `property="og:title" content="${escapeHtml(title)}"`
-        );
-        
-        html = html.replace(
-            /property="og:description" content="[^"]*"/,
-            `property="og:description" content="${escapeHtml(description)}"`
-        );
-        
-        html = html.replace(
-            /id="og-image"[^>]*\/>/,
-            `id="og-image" content="${imageUrl}" />`
-        );
-        
-        html = html.replace(
-            /property="og:url" content="[^"]*"/,
-            `property="og:url" content="${canonicalUrl}"`
-        );
-        
-        html = html.replace(
-            /id="canonical-url"[^>]*\/>/,
-            `id="canonical-url" href="${canonicalUrl}" />`
-        );
-        
-        // Update Twitter tags
-        html = html.replace(
-            /id="twitter-title" content="[^"]*"/,
-            `id="twitter-title" content="${escapeHtml(title)}"`
-        );
-        
-        html = html.replace(
-            /id="twitter-description" content="[^"]*"/,
-            `id="twitter-description" content="${escapeHtml(description)}"`
-        );
-        
-        html = html.replace(
-            /id="twitter-image" content="[^"]*"/,
-            `id="twitter-image" content="${imageUrl}"`
-        );
+        const safeTitle = escapeHtml(String(title));
+        const safeDescription = escapeHtml(String(description));
+        const safeImageUrl = escapeHtml(String(imageUrl));
+        const safeCanonicalUrl = escapeHtml(String(canonicalUrl));
+
+        // Update standard, Open Graph, canonical and Twitter metadata in the HTML
+        // response itself so social crawlers receive the correct preview without JS.
+        html = html.replace(/<title id="page-title">.*?<\/title>/is,
+            `<title id="page-title">${safeTitle}</title>`);
+        html = html.replace(/name="description" content="[^"]*"/i,
+            `name="description" content="${safeDescription}"`);
+        html = html.replace(/id="page-description" content="[^"]*"/i,
+            `id="page-description" content="${safeDescription}"`);
+        html = html.replace(/property="og:site_name" content="[^"]*"/i,
+            'property="og:site_name" content="ExamCompass"');
+        html = html.replace(/property="og:title" content="[^"]*"/i,
+            `property="og:title" content="${safeTitle}"`);
+        html = html.replace(/property="og:description" content="[^"]*"/i,
+            `property="og:description" content="${safeDescription}"`);
+        html = html.replace(/property="og:image" content="[^"]*"/i,
+            `property="og:image" content="${safeImageUrl}"`);
+        html = html.replace(/id="og-image"[^>]*\/>/i,
+            `id="og-image" content="${safeImageUrl}" />`);
+        html = html.replace(/property="og:url" content="[^"]*"/i,
+            `property="og:url" content="${safeCanonicalUrl}"`);
+        html = html.replace(/id="canonical-url"[^>]*\/>/i,
+            `id="canonical-url" href="${safeCanonicalUrl}" />`);
+        html = html.replace(/name="twitter:title" content="[^"]*"/i,
+            `name="twitter:title" content="${safeTitle}"`);
+        html = html.replace(/name="twitter:description" content="[^"]*"/i,
+            `name="twitter:description" content="${safeDescription}"`);
+        html = html.replace(/name="twitter:image" content="[^"]*"/i,
+            `name="twitter:image" content="${safeImageUrl}"`);
+        html = html.replace(/id="twitter-title" content="[^"]*"/i,
+            `id="twitter-title" content="${safeTitle}"`);
+        html = html.replace(/id="twitter-description" content="[^"]*"/i,
+            `id="twitter-description" content="${safeDescription}"`);
+        html = html.replace(/id="twitter-image" content="[^"]*"/i,
+            `id="twitter-image" content="${safeImageUrl}"`);
 
         res.type('text/html').send(html);
     } catch (error) {
@@ -811,29 +825,24 @@ app.get('/tutor/mock', async (req, res) => {
 });
 
 // ============ HELPER FUNCTION: Generate Cloudinary OG Image ============
-function generateCloudinaryOGImage(courseCode, questionCount, examType) {
+function generateCloudinaryOGImage(examLabel, detailLabel, examType) {
     try {
-        const CLOUDINARY_CLOUD = process.env.CLOUDINARY_CLOUD_NAME || "da7o22rnq";
-        const CLOUDINARY_BASE = `https://res.cloudinary.com/${CLOUDINARY_CLOUD}/image/upload`;
-        
-        // Encode text for Cloudinary
-        const courseText = encodeURIComponent(courseCode);
-        const questionText = encodeURIComponent(`${questionCount} Questions`);
-        const typeText = encodeURIComponent(examType.toUpperCase());
+        const cloudName = process.env.CLOUDINARY_CLOUD_NAME || 'da7o22rnq';
+        const cloudinaryBase = `https://res.cloudinary.com/${cloudName}/image/upload`;
+        const encodeOverlayText = (value) => encodeURIComponent(String(value || '').toUpperCase())
+            .replace(/%2F/gi, '%252F');
 
-        // Create text layer overlays
+        const labelText = encodeOverlayText(examLabel);
+        const detailText = encodeOverlayText(detailLabel);
+        const typeText = encodeOverlayText(examType);
+
         const overlays = [
-            `l_text:Arial_80_bold:${courseText},c_fit,w_900,h_300,co_rgb:1e40af,g_north,y_80`,
-            `l_text:Arial_40:${questionText},c_fit,w_900,h_100,co_rgb:666666,g_center,y_20`,
-            `l_text:Arial_30_bold:${typeText},c_fit,w_900,h_100,co_rgb:ffd500,g_south,y_60`
+            `l_text:Arial_70_bold:${labelText},c_fit,w_900,h_260,co_rgb:1e40af,g_north,y_80`,
+            `l_text:Arial_38:${detailText},c_fit,w_900,h_100,co_rgb:666666,g_center,y_20`,
+            `l_text:Arial_28_bold:${typeText},c_fit,w_900,h_100,co_rgb:ffd500,g_south,y_60`
         ].join('/');
 
-        // Build complete URL
-        const imageUrl = `${CLOUDINARY_BASE}/c_scale,w_1200,h_630,b_auto/` +
-                        `${overlays}/` +
-                        `v1766033098/editor-uploads/hqkaws7fzstlyyuamlxf.png`;
-
-        return imageUrl;
+        return `${cloudinaryBase}/c_scale,w_1200,h_630,b_auto/${overlays}/v1766033098/editor-uploads/hqkaws7fzstlyyuamlxf.png`;
     } catch (error) {
         console.error('Error generating OG image:', error);
         return 'https://res.cloudinary.com/da7o22rnq/image/upload/v1766033098/editor-uploads/hqkaws7fzstlyyuamlxf.png';
