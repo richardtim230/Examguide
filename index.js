@@ -647,42 +647,155 @@ app.post("/api/departments/:id/image", uploadToMemory.single("image"), authentic
   }
 });
 
+// Server-rendered article metadata for search engines and social crawlers.
+// Keep the existing /blog/:slug-:id URL format and frontend template.
+const escapeMetaHtml = (value = "") => String(value)
+  .replace(/&/g, "&amp;")
+  .replace(/"/g, "&quot;")
+  .replace(/</g, "&lt;")
+  .replace(/>/g, "&gt;");
+
+const articlePlainText = (value = "") => String(value)
+  .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, " ")
+  .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, " ")
+  .replace(/<[^>]+>/g, " ")
+  .replace(/&nbsp;/gi, " ")
+  .replace(/&amp;/gi, "&")
+  .replace(/&quot;/gi, '"')
+  .replace(/&#39;|&apos;/gi, "'")
+  .replace(/\s+/g, " ")
+  .trim();
+
+const setMetaTag = (html, attribute, key, content) => {
+  const safeContent = escapeMetaHtml(content);
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(
+    `<meta\\s+${attribute}=["']${escapedKey}["'][^>]*>`,
+    "i"
+  );
+  const tag = `<meta ${attribute}="${key}" content="${safeContent}">`;
+
+  if (pattern.test(html)) return html.replace(pattern, tag);
+
+  // Add missing metadata inside <head>, rather than silently omitting it.
+  return html.replace(/<\/head>/i, `    ${tag}\n</head>`);
+};
+
+const setLinkTag = (html, rel, href) => {
+  const safeHref = escapeMetaHtml(href);
+  const pattern = new RegExp(`<link\\s+rel=["']${rel}["'][^>]*>`, "i");
+  const tag = `<link rel="${rel}" href="${safeHref}">`;
+  if (pattern.test(html)) return html.replace(pattern, tag);
+  return html.replace(/<\/head>/i, `    ${tag}\n</head>`);
+};
+
 app.get('/blog/:slug-:id', async (req, res) => {
-  const { id, slug } = req.params;
-  // Fetch post data from DB or API
-  const postRes = await fetch(`https://examguard-jmvj.onrender.com/api/public/posts/${id}`);
-  if (!postRes.ok) return res.status(404).send('Post not found');
-  const post = await postRes.json();
+  try {
+    const { id, slug } = req.params;
 
-  // Read the HTML template
-  const templatePath = path.join(process.cwd(), 'views', 'blog-details.html');
-  let html = fs.readFileSync(templatePath, 'utf8');
+    // Use the existing public article API; no changes to article lookup or URLs.
+    const apiBase = (process.env.EXAMGUARD_API_BASE_URL || "https://examguard-jmvj.onrender.com").replace(/\/+$/, "");
+    const postRes = await fetch(`${apiBase}/api/public/posts/${encodeURIComponent(id)}`);
 
-  // Prepare dynamic meta tag values
-  const title = post.title || 'Blog Post';
-  const description = post.summary || (post.content ? post.content.replace(/<[^>]+>/g, '').substring(0, 150) : '');
-  const image = (post.images && post.images[0]) || post.imageUrl || '/default.jpg';
-  const author = post.authorName || 'Author';
-  const date = post.date || new Date().toISOString();
-  const canonicalUrl = `https://oau.examguard.com.ng/blog/${slug}-${id}`;
+    if (!postRes.ok) {
+      return res.status(postRes.status === 404 ? 404 : 502).send("Article not found");
+    }
 
-  // Replace meta tags and placeholders
-  html = html
-    .replace(/<title>.*?<\/title>/, `<title>${title} | OAU ExamGuard</title>`)
-    .replace(/<meta name="description" content=".*?"/, `<meta name="description" content="${description}"`)
-    .replace(/<meta property="og:title" content=".*?"/, `<meta property="og:title" content="${title}"`)
-    .replace(/<meta property="og:description" content=".*?"/, `<meta property="og:description" content="${description}"`)
-    .replace(/<meta property="og:image" content=".*?"/, `<meta property="og:image" content="${image}"`)
-    .replace(/<meta property="og:url" content=".*?"/, `<meta property="og:url" content="${canonicalUrl}"`)
-    .replace(/<meta name="twitter:title" content=".*?"/, `<meta name="twitter:title" content="${title}"`)
-    .replace(/<meta name="twitter:description" content=".*?"/, `<meta name="twitter:description" content="${description}"`)
-    .replace(/<meta name="twitter:image" content=".*?"/, `<meta name="twitter:image" content="${image}"`)
-    .replace(/<link rel="canonical" href=".*?"/, `<link rel="canonical" href="${canonicalUrl}"`);
+    const post = await postRes.json();
+    const templatePath = path.join(process.cwd(), 'views', 'blog-details.html');
 
-  // Optionally, replace the article content, title, author, etc. in the body if you use placeholders (e.g., {{postTitle}})
-  // html = html.replace('{{postTitle}}', title).replace('{{postContent}}', post.content);
+    if (!fs.existsSync(templatePath)) {
+      console.error("Article template not found:", templatePath);
+      return res.status(500).send("Article page template is unavailable");
+    }
 
-  res.send(html);
+    let html = fs.readFileSync(templatePath, 'utf8');
+
+    const siteUrl = (process.env.PUBLIC_SITE_URL || "https://oau.examguard.com.ng").replace(/\/+$/, "");
+    const canonicalUrl = `${siteUrl}/blog/${slug}-${id}`;
+    const title = articlePlainText(post.title || "Article");
+    const description = articlePlainText(post.summary || post.excerpt || post.content || "")
+      .slice(0, 300) || "Read this article on OAU ExamGuard.";
+    const author = articlePlainText(
+      post.authorName ||
+      post.author?.fullname ||
+      post.author?.username ||
+      "OAU ExamGuard"
+    );
+    const publishedDate = post.date || post.createdAt || new Date().toISOString();
+
+    let image = (Array.isArray(post.images) && post.images.find(Boolean)) || post.imageUrl || "";
+    if (image && !/^https?:\/\//i.test(image)) {
+      image = `${siteUrl}/${String(image).replace(/^\/+/, "")}`;
+    }
+    if (!image) image = `${siteUrl}/default.jpg`;
+
+    const fullTitle = `${title} | OAU ExamGuard`;
+    const safeJsonLd = JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "mainEntityOfPage": { "@type": "WebPage", "@id": canonicalUrl },
+      "headline": title,
+      "description": description,
+      "image": [image],
+      "datePublished": publishedDate,
+      "dateModified": post.updatedAt || publishedDate,
+      "author": { "@type": "Person", "name": author },
+      "publisher": {
+        "@type": "Organization",
+        "name": "OAU ExamGuard",
+        "url": siteUrl
+      }
+    }).replace(/</g, "\\u003c");
+
+    // Dynamic standard SEO metadata.
+    html = html.replace(/<title\b[^>]*>[\s\S]*?<\/title>/i, `<title>${escapeMetaHtml(fullTitle)}</title>`);
+    html = setMetaTag(html, "name", "title", fullTitle);
+    html = setMetaTag(html, "name", "description", description);
+    html = setMetaTag(html, "name", "author", author);
+    html = setLinkTag(html, "canonical", canonicalUrl);
+
+    // Open Graph metadata used by WhatsApp, Facebook, LinkedIn and others.
+    html = setMetaTag(html, "property", "og:type", "article");
+    html = setMetaTag(html, "property", "og:site_name", "OAU ExamGuard");
+    html = setMetaTag(html, "property", "og:url", canonicalUrl);
+    html = setMetaTag(html, "property", "og:title", title);
+    html = setMetaTag(html, "property", "og:description", description);
+    html = setMetaTag(html, "property", "og:image", image);
+    html = setMetaTag(html, "property", "og:image:secure_url", image);
+    html = setMetaTag(html, "property", "og:image:alt", title);
+    html = setMetaTag(html, "property", "article:published_time", publishedDate);
+    html = setMetaTag(html, "property", "article:author", author);
+
+    // Twitter / X large image card.
+    html = setMetaTag(html, "name", "twitter:card", "summary_large_image");
+    html = setMetaTag(html, "name", "twitter:url", canonicalUrl);
+    html = setMetaTag(html, "name", "twitter:title", title);
+    html = setMetaTag(html, "name", "twitter:description", description);
+    html = setMetaTag(html, "name", "twitter:image", image);
+    html = setMetaTag(html, "name", "twitter:image:alt", title);
+
+    // Replace the existing JSON-LD placeholder, or insert the schema if absent.
+    const schemaScript = `<script id="schema-article" type="application/ld+json">${safeJsonLd}</script>`;
+    if (/<script\b[^>]*id=["']schema-article["'][^>]*>[\s\S]*?<\/script>/i.test(html)) {
+      html = html.replace(
+        /<script\b[^>]*id=["']schema-article["'][^>]*>[\s\S]*?<\/script>/i,
+        schemaScript
+      );
+    } else {
+      html = html.replace(/<\/head>/i, `    ${schemaScript}\n</head>`);
+    }
+
+    // Expose the article title in the page's existing title placeholder when present.
+    html = html.replace(/\{\{postTitle\}\}/g, escapeMetaHtml(title));
+
+    res.set("Cache-Control", "public, max-age=300, s-maxage=300");
+    res.set("X-Robots-Tag", "index, follow");
+    return res.type("html").send(html);
+  } catch (error) {
+    console.error("Failed to render article social metadata:", error);
+    return res.status(500).send("Could not load this article");
+  }
 });
 
 app.post("/api/auth/change-password", authenticate, async (req, res) => {
@@ -712,110 +825,96 @@ app.post("/api/auth/change-password", authenticate, async (req, res) => {
 // ============ DYNAMIC OG META TAGS FOR MOCK EXAMS ============
 app.get('/tutor/mock', async (req, res) => {
     try {
-        const accessCode = String(req.query.accessCode || '').trim();
-        const requestedCourseCode = String(req.query.courseCode || req.query.examCode || '').trim();
-
-        // Serve the existing page unchanged; only its server-rendered metadata is customized.
+        const { accessCode, courseCode } = req.query;
+        
+        // Read your HTML template
         let html = fs.readFileSync('./tutor/mock.html', 'utf8');
+        
+        // Default meta tags (fallback)
+        let title = "OAU ExamGuard | Exam Access";
+        let description = "Join OAU students for mock tests, past questions, blogging, and a safe student marketplace. Your exam, our priority.";
+        let imageUrl = "https://res.cloudinary.com/da7o22rnq/image/upload/v1766033098/editor-uploads/hqkaws7fzstlyyuamlxf.png";
+        let canonicalUrl = `https://oau.examguard.com.ng/tutor/mock`;
 
-        const defaultTitle = 'ExamCompass | Mock Exams';
-        const defaultDescription = 'Prepare with structured mock examinations on ExamCompass. Review exam details and practise with confidence.';
-        const defaultImage = 'https://res.cloudinary.com/da7o22rnq/image/upload/v1766033098/editor-uploads/hqkaws7fzstlyyuamlxf.png';
-        const canonicalUrl = `${String(FRONTEND_ORIGIN).replace(/\/+$/, '')}/tutor/mock`;
-
-        let title = defaultTitle;
-        let description = defaultDescription;
-        let imageUrl = defaultImage;
-
-        // accessCode is used only for the server-side lookup. It is never placed in
-        // canonical/Open Graph URLs or social metadata.
-        if (accessCode) {
+        // If exam parameters exist, fetch and customize
+        if (accessCode && courseCode) {
             try {
+                // Import ExamSet model
                 const ExamSet = mongoose.model('ExamSet');
-                const examInfo = await ExamSet.findOne({ accessCode }).select(
-                    'subject title duration examCategory institutionName studyLevel academicLevel examType'
-                ).lean();
-
+                const examInfo = await ExamSet.findOne({ accessCode });
+                
                 if (examInfo) {
-                    const examName = String(
-                        examInfo.title || examInfo.subject || requestedCourseCode || 'Mock Exam'
-                    ).trim();
-                    const subject = String(examInfo.subject || '').trim();
-                    const institution = String(examInfo.institutionName || '').trim();
-                    const category = String(examInfo.examCategory || '').trim();
-                    const level = String(examInfo.academicLevel || examInfo.studyLevel || '').trim();
-                    const durationSeconds = Number(examInfo.duration);
-                    const durationMinutes = Number.isFinite(durationSeconds) && durationSeconds > 0
-                        ? Math.max(1, Math.round(durationSeconds / 60))
-                        : null;
-
-                    const rawType = String(examInfo.examType || 'cbt').toLowerCase();
-                    const typeLabels = {
-                        cbt: 'Multiple-choice CBT',
-                        theory: 'Theory examination',
-                        hybrid: 'Hybrid examination'
-                    };
-                    const typeLabel = typeLabels[rawType] || 'Mock examination';
-
-                    const contextParts = [category, institution, level].filter(Boolean);
-                    const context = contextParts.length ? ` ${contextParts.join(' · ')}` : '';
-                    const durationText = durationMinutes
-                        ? ` Duration: ${durationMinutes} minutes.`
-                        : '';
-
-                    title = `${examName} Mock Exam | ExamCompass`;
-                    description = `Prepare for ${subject || examName} with the ${typeLabel.toLowerCase()} on ExamCompass.${context ? ` Exam details:${context}.` : ''}${durationText} Access the practice exam and test your readiness.`;
-                    imageUrl = generateCloudinaryOGImage(
-                        subject || examName,
-                        durationMinutes ? `${durationMinutes} MINUTES` : 'MOCK EXAM',
-                        typeLabel
-                    );
+                    const totalQuestions = examInfo.totalQuestions || examInfo.questions?.length || 0;
+                    const duration = examInfo.duration ? Math.round(examInfo.duration / 60) : 'Not specified';
+                    const examType = examInfo.examType || 'Mock Test';
+                    
+                    title = `${courseCode} Mock Exam | OAU ExamGuard`;
+                    description = `Access the ${courseCode} mock exam with ${totalQuestions} questions. Duration: ${duration} mins. Only 8 credits required. ${examType} format. Join OAU students now!`;
+                    
+                    // Generate Cloudinary dynamic image with text overlays
+                    imageUrl = generateCloudinaryOGImage(courseCode, totalQuestions, examType);
+                    canonicalUrl = `https://oau.examguard.com.ng/tutor/mock?accessCode=${encodeURIComponent(accessCode)}&courseCode=${encodeURIComponent(courseCode)}`;
                 }
-            } catch (lookupError) {
-                console.error('Error fetching exam information for social preview:', lookupError);
-                // Keep safe ExamCompass defaults if the exam lookup is unavailable.
+            } catch (err) {
+                console.error('Error fetching exam info for OG tags:', err);
+                // Use defaults if fetch fails
             }
         }
 
-        const safeTitle = escapeHtml(String(title));
-        const safeDescription = escapeHtml(String(description));
-        const safeImageUrl = escapeHtml(String(imageUrl));
-        const safeCanonicalUrl = escapeHtml(String(canonicalUrl));
-
-        // Update standard, Open Graph, canonical and Twitter metadata in the HTML
-        // response itself so social crawlers receive the correct preview without JS.
-        html = html.replace(/<title id="page-title">.*?<\/title>/is,
-            `<title id="page-title">${safeTitle}</title>`);
-        html = html.replace(/name="description" content="[^"]*"/i,
-            `name="description" content="${safeDescription}"`);
-        html = html.replace(/id="page-description" content="[^"]*"/i,
-            `id="page-description" content="${safeDescription}"`);
-        html = html.replace(/property="og:site_name" content="[^"]*"/i,
-            'property="og:site_name" content="ExamCompass"');
-        html = html.replace(/property="og:title" content="[^"]*"/i,
-            `property="og:title" content="${safeTitle}"`);
-        html = html.replace(/property="og:description" content="[^"]*"/i,
-            `property="og:description" content="${safeDescription}"`);
-        html = html.replace(/property="og:image" content="[^"]*"/i,
-            `property="og:image" content="${safeImageUrl}"`);
-        html = html.replace(/id="og-image"[^>]*\/>/i,
-            `id="og-image" content="${safeImageUrl}" />`);
-        html = html.replace(/property="og:url" content="[^"]*"/i,
-            `property="og:url" content="${safeCanonicalUrl}"`);
-        html = html.replace(/id="canonical-url"[^>]*\/>/i,
-            `id="canonical-url" href="${safeCanonicalUrl}" />`);
-        html = html.replace(/name="twitter:title" content="[^"]*"/i,
-            `name="twitter:title" content="${safeTitle}"`);
-        html = html.replace(/name="twitter:description" content="[^"]*"/i,
-            `name="twitter:description" content="${safeDescription}"`);
-        html = html.replace(/name="twitter:image" content="[^"]*"/i,
-            `name="twitter:image" content="${safeImageUrl}"`);
-        html = html.replace(/id="twitter-title" content="[^"]*"/i,
-            `id="twitter-title" content="${safeTitle}"`);
-        html = html.replace(/id="twitter-description" content="[^"]*"/i,
-            `id="twitter-description" content="${safeDescription}"`);
-        html = html.replace(/id="twitter-image" content="[^"]*"/i,
-            `id="twitter-image" content="${safeImageUrl}"`);
+        // Replace meta tags in HTML
+        html = html.replace(
+            /<title id="page-title">.*?<\/title>/,
+            `<title id="page-title">${escapeHtml(title)}</title>`
+        );
+        
+        html = html.replace(
+            /id="page-description" content="[^"]*"/,
+            `id="page-description" content="${escapeHtml(description)}"`
+        );
+        
+        html = html.replace(
+            /id="og-title" \/>/,
+            `id="og-title" />`
+        ).replace(
+            /property="og:title" content="[^"]*"/,
+            `property="og:title" content="${escapeHtml(title)}"`
+        );
+        
+        html = html.replace(
+            /property="og:description" content="[^"]*"/,
+            `property="og:description" content="${escapeHtml(description)}"`
+        );
+        
+        html = html.replace(
+            /id="og-image"[^>]*\/>/,
+            `id="og-image" content="${imageUrl}" />`
+        );
+        
+        html = html.replace(
+            /property="og:url" content="[^"]*"/,
+            `property="og:url" content="${canonicalUrl}"`
+        );
+        
+        html = html.replace(
+            /id="canonical-url"[^>]*\/>/,
+            `id="canonical-url" href="${canonicalUrl}" />`
+        );
+        
+        // Update Twitter tags
+        html = html.replace(
+            /id="twitter-title" content="[^"]*"/,
+            `id="twitter-title" content="${escapeHtml(title)}"`
+        );
+        
+        html = html.replace(
+            /id="twitter-description" content="[^"]*"/,
+            `id="twitter-description" content="${escapeHtml(description)}"`
+        );
+        
+        html = html.replace(
+            /id="twitter-image" content="[^"]*"/,
+            `id="twitter-image" content="${imageUrl}"`
+        );
 
         res.type('text/html').send(html);
     } catch (error) {
@@ -825,24 +924,29 @@ app.get('/tutor/mock', async (req, res) => {
 });
 
 // ============ HELPER FUNCTION: Generate Cloudinary OG Image ============
-function generateCloudinaryOGImage(examLabel, detailLabel, examType) {
+function generateCloudinaryOGImage(courseCode, questionCount, examType) {
     try {
-        const cloudName = process.env.CLOUDINARY_CLOUD_NAME || 'da7o22rnq';
-        const cloudinaryBase = `https://res.cloudinary.com/${cloudName}/image/upload`;
-        const encodeOverlayText = (value) => encodeURIComponent(String(value || '').toUpperCase())
-            .replace(/%2F/gi, '%252F');
+        const CLOUDINARY_CLOUD = process.env.CLOUDINARY_CLOUD_NAME || "da7o22rnq";
+        const CLOUDINARY_BASE = `https://res.cloudinary.com/${CLOUDINARY_CLOUD}/image/upload`;
+        
+        // Encode text for Cloudinary
+        const courseText = encodeURIComponent(courseCode);
+        const questionText = encodeURIComponent(`${questionCount} Questions`);
+        const typeText = encodeURIComponent(examType.toUpperCase());
 
-        const labelText = encodeOverlayText(examLabel);
-        const detailText = encodeOverlayText(detailLabel);
-        const typeText = encodeOverlayText(examType);
-
+        // Create text layer overlays
         const overlays = [
-            `l_text:Arial_70_bold:${labelText},c_fit,w_900,h_260,co_rgb:1e40af,g_north,y_80`,
-            `l_text:Arial_38:${detailText},c_fit,w_900,h_100,co_rgb:666666,g_center,y_20`,
-            `l_text:Arial_28_bold:${typeText},c_fit,w_900,h_100,co_rgb:ffd500,g_south,y_60`
+            `l_text:Arial_80_bold:${courseText},c_fit,w_900,h_300,co_rgb:1e40af,g_north,y_80`,
+            `l_text:Arial_40:${questionText},c_fit,w_900,h_100,co_rgb:666666,g_center,y_20`,
+            `l_text:Arial_30_bold:${typeText},c_fit,w_900,h_100,co_rgb:ffd500,g_south,y_60`
         ].join('/');
 
-        return `${cloudinaryBase}/c_scale,w_1200,h_630,b_auto/${overlays}/v1766033098/editor-uploads/hqkaws7fzstlyyuamlxf.png`;
+        // Build complete URL
+        const imageUrl = `${CLOUDINARY_BASE}/c_scale,w_1200,h_630,b_auto/` +
+                        `${overlays}/` +
+                        `v1766033098/editor-uploads/hqkaws7fzstlyyuamlxf.png`;
+
+        return imageUrl;
     } catch (error) {
         console.error('Error generating OG image:', error);
         return 'https://res.cloudinary.com/da7o22rnq/image/upload/v1766033098/editor-uploads/hqkaws7fzstlyyuamlxf.png';
@@ -3637,39 +3741,6 @@ app.use("/api", postsRoutes);
 app.use("/api/exam-reports", examReportsRouter);
 app.use("/api/ai-practice", aiPracticeRoutes);
 app.use("/api/studypadi/ai", studypadiAiRoutes);
-// Public, minimal exam metadata endpoint used only to render share-card previews.
-// It deliberately does not return the access code, questions, answers, owner, or private data.
-app.get("/api/public/exam-preview", async (req, res) => {
-  try {
-    const accessCode = String(req.query.accessCode || "").trim();
-    if (!accessCode || accessCode.length > 100) {
-      return res.status(400).json({ message: "A valid access code is required." });
-    }
-
-    const ExamSet = mongoose.model("ExamSet");
-    const exam = await ExamSet.findOne({ accessCode })
-      .select("subject title duration examCategory institutionName studyLevel academicLevel examType")
-      .lean();
-
-    if (!exam) return res.status(404).json({ message: "Exam not found." });
-
-    res.set("Cache-Control", "no-store");
-    return res.json({
-      subject: String(exam.subject || "").trim(),
-      title: String(exam.title || "").trim(),
-      duration: Number(exam.duration) || 0,
-      examCategory: String(exam.examCategory || "").trim(),
-      institutionName: String(exam.institutionName || "").trim(),
-      studyLevel: String(exam.studyLevel || "").trim(),
-      academicLevel: String(exam.academicLevel || "").trim(),
-      examType: String(exam.examType || "cbt").toLowerCase()
-    });
-  } catch (error) {
-    console.error("Public exam preview lookup error:", error);
-    return res.status(500).json({ message: "Unable to load exam preview." });
-  }
-});
-
 app.use("/api/exam-set", examSetRoutes);
 app.use("/api/cbt-questions", cbtQuestionsRoutes);
 app.use("/api/theory-answers", theoryAnswersRoutes);
