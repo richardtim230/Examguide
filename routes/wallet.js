@@ -234,35 +234,23 @@ async function completeFunding(reference) {
     throw error;
   }
 
-  // Paystack may charge the customer a gateway fee on top of the amount
-  // requested for the wallet. The verified gross amount must cover the request,
-  // but only the originally requested amount is ever credited to the wallet.
-  const actualAmountCharged = naira(Number(payment.amount) / 100);
-  const requestedAmount = naira(tx.amount);
-
-  if (!Number.isFinite(actualAmountCharged) || actualAmountCharged <= 0) {
-    const error = new Error("Paystack returned an invalid verified payment amount.");
-    error.status = 409;
-    throw error;
-  }
-  if (actualAmountCharged < requestedAmount) {
+  const paidNaira = naira(Number(payment.amount) / 100);
+  const requestedNaira = naira(tx.amount);
+  if (!Number.isFinite(paidNaira) || paidNaira < requestedNaira) {
     const error = new Error("Verified payment amount is less than the requested wallet funding amount.");
     error.status = 409;
     throw error;
   }
-
-  // Guard against treating an arbitrary overpayment as a gateway fee.
-  // Override with PAYSTACK_MAX_WALLET_FEE_PERCENT if Paystack's fee policy
-  // for this account changes. A small fixed allowance handles rounding/minimums.
-  const maxGatewayFeePercent = Number(process.env.PAYSTACK_MAX_WALLET_FEE_PERCENT || 5);
-  const maxGatewayFee = naira((requestedAmount * maxGatewayFeePercent / 100) + 100);
-  const gatewayFee = naira(actualAmountCharged - requestedAmount);
-  if (!Number.isFinite(maxGatewayFeePercent) || maxGatewayFeePercent < 0 || gatewayFee > maxGatewayFee) {
-    const error = new Error("Verified payment exceeds the allowed Paystack gateway-fee tolerance. Please contact support.");
+  // Paystack may charge the customer a gateway fee on top of the wallet amount.
+  // Only accept a modest, bounded difference; never credit the fee to the wallet.
+  const gatewayFee = naira(paidNaira - requestedNaira);
+  const maxGatewayFeePercent = Math.max(0, Number(process.env.WALLET_MAX_GATEWAY_FEE_PERCENT || 5));
+  const maxGatewayFee = naira(requestedNaira * maxGatewayFeePercent / 100 + 1);
+  if (gatewayFee > maxGatewayFee) {
+    const error = new Error("Verified payment exceeds the permitted gateway-fee allowance. Manual review is required.");
     error.status = 409;
     throw error;
   }
-
   if (payment.currency && payment.currency !== "NGN") {
     const error = new Error("Only NGN payments are accepted for this wallet.");
     error.status = 400;
@@ -281,8 +269,8 @@ async function completeFunding(reference) {
       }
       const wallet = await Wallet.findById(currentTx.wallet).session(session);
       if (!wallet) throw new Error("Wallet record not found.");
-      wallet.balance = naira(wallet.balance + requestedAmount);
-      wallet.totalFunded = naira(wallet.totalFunded + requestedAmount);
+      wallet.balance = naira(wallet.balance + requestedNaira);
+      wallet.totalFunded = naira(wallet.totalFunded + requestedNaira);
       await wallet.save({ session });
 
       currentTx.status = "successful";
@@ -292,10 +280,10 @@ async function completeFunding(reference) {
         paystackTransactionId: payment.id,
         channel: payment.channel,
         paidAt: payment.paid_at,
-        requestedAmount,
-        actualAmountCharged,
+        requestedAmount: requestedNaira,
+        actualAmountCharged: paidNaira,
         gatewayFee,
-        walletCredit: requestedAmount
+        walletCredit: requestedNaira
       };
       await currentTx.save({ session });
       result = { alreadyProcessed: false, transaction: currentTx };

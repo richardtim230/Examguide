@@ -291,4 +291,103 @@ router.get('/audit-logs', async (req, res) => {
   } catch (error) { console.error('[AdminFinance] audit:', error); res.status(500).json({ success: false, message: 'Unable to load audit logs.' }); }
 });
 
+
+// POST /transactions/:id/paystack/verify — verify and safely settle a pending wallet funding.
+router.post('/transactions/:id/paystack/verify', async (req, res) => {
+  if (!validId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid transaction ID.' });
+  const secret = process.env.PAYSTACK_SECRET_KEY;
+  if (!secret) return res.status(500).json({ success: false, message: 'Paystack is not configured.' });
+  try {
+    const tx = await WalletTransaction.findById(req.params.id);
+    if (!tx || tx.type !== 'funding' || tx.direction !== 'credit') {
+      return res.status(404).json({ success: false, message: 'Wallet funding transaction not found.' });
+    }
+    if (tx.status === 'successful') {
+      return res.json({ success: true, verified: true, alreadyProcessed: true, transaction: tx });
+    }
+    if (tx.status !== 'pending') {
+      return res.status(409).json({ success: false, verified: false, message: 'This funding transaction is not pending.' });
+    }
+
+    const response = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(tx.reference)}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' }
+    });
+    const payload = await response.json();
+    if (!response.ok || !payload.status || !payload.data) {
+      return res.status(502).json({ success: false, verified: false, message: payload.message || 'Unable to verify payment with Paystack.' });
+    }
+    const payment = payload.data;
+    if (payment.reference !== tx.reference || payment.status !== 'success') {
+      return res.status(409).json({ success: true, verified: false, payment: { status: payment.status, reference: payment.reference } });
+    }
+    if (payment.currency && payment.currency !== 'NGN') {
+      return res.status(409).json({ success: true, verified: false, message: 'Only NGN payments are accepted.' });
+    }
+
+    const requestedAmount = roundMoney(tx.amount);
+    const actualAmountCharged = roundMoney(Number(payment.amount) / 100);
+    if (!Number.isFinite(actualAmountCharged) || actualAmountCharged < requestedAmount) {
+      return res.status(409).json({ success: true, verified: false, message: 'Verified payment amount is less than the requested wallet funding amount.' });
+    }
+    const gatewayFee = roundMoney(actualAmountCharged - requestedAmount);
+    const maxFeePercent = Math.max(0, Number(process.env.WALLET_MAX_GATEWAY_FEE_PERCENT || 5));
+    const maxAllowedFee = roundMoney(requestedAmount * maxFeePercent / 100 + 1);
+    if (gatewayFee > maxAllowedFee) {
+      return res.status(409).json({
+        success: true, verified: false,
+        message: 'Verified payment exceeds the permitted gateway-fee allowance. Manual review is required.',
+        checks: { amountMatches: false, currencyMatches: true, referenceMatches: true },
+        payment: { status: payment.status, reference: payment.reference, amount: payment.amount, currency: payment.currency },
+        transaction: { _id: tx._id, amount: requestedAmount, reference: tx.reference }
+      });
+    }
+
+    const session = await mongoose.startSession();
+    let settled;
+    try {
+      await session.withTransaction(async () => {
+        const currentTx = await WalletTransaction.findOne({ _id: tx._id, status: 'pending' }).session(session);
+        if (!currentTx) {
+          const latest = await WalletTransaction.findById(tx._id).session(session);
+          settled = { alreadyProcessed: true, transaction: latest };
+          return;
+        }
+        const wallet = await Wallet.findById(currentTx.wallet).session(session);
+        if (!wallet) { const e = new Error('Wallet record not found.'); e.status = 404; throw e; }
+
+        wallet.balance = roundMoney(Number(wallet.balance || 0) + requestedAmount);
+        wallet.totalFunded = roundMoney(Number(wallet.totalFunded || 0) + requestedAmount);
+        await wallet.save({ session });
+
+        currentTx.status = 'successful';
+        currentTx.completedAt = new Date();
+        currentTx.metadata = {
+          ...(currentTx.metadata || {}),
+          paystackTransactionId: payment.id,
+          channel: payment.channel,
+          paidAt: payment.paid_at,
+          requestedAmount,
+          actualAmountCharged,
+          gatewayFee,
+          walletCredit: requestedAmount,
+          verifiedByAdmin: String(actorId(req))
+        };
+        await currentTx.save({ session });
+        settled = { alreadyProcessed: false, transaction: currentTx, balance: wallet.balance };
+      });
+    } finally {
+      await session.endSession();
+    }
+    return res.json({
+      success: true, verified: true, ...settled,
+      payment: { status: payment.status, reference: payment.reference, amount: payment.amount, currency: payment.currency, channel: payment.channel, paidAt: payment.paid_at },
+      accounting: { requestedAmount, actualAmountCharged, gatewayFee, walletCredit: requestedAmount }
+    });
+  } catch (error) {
+    console.error('[AdminFinance] Paystack verification:', error);
+    return res.status(error.status || 500).json({ success: false, verified: false, message: error.message || 'Unable to verify wallet funding.' });
+  }
+});
+
 export default router;
