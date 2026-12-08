@@ -277,6 +277,103 @@ router.post('/withdrawals/:id/process', async (req, res) => {
   } finally { await session.endSession(); }
 });
 
+
+
+// Paystack verification is read-only. A verified payment is not credited until
+// an administrator explicitly chooses the destination in the confirmation modal.
+async function verifyPaystackReference(reference) {
+  const secret = process.env.PAYSTACK_SECRET_KEY;
+  if (!secret) { const e = new Error('Paystack is not configured. Set PAYSTACK_SECRET_KEY.'); e.status = 503; throw e; }
+  const response = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
+    headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' }
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || !payload.status || !payload.data) {
+    const e = new Error(payload.message || 'Unable to verify this reference with Paystack.'); e.status = response.status || 502; throw e;
+  }
+  return payload.data;
+}
+
+router.post('/transactions/:id/paystack/verify', async (req, res) => {
+  try {
+    if (!validId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid transaction ID.' });
+    const tx = await WalletTransaction.findById(req.params.id).populate('user', 'fullname username email').lean();
+    if (!tx) return res.status(404).json({ success: false, message: 'Transaction not found.' });
+    if (tx.type !== 'funding' || tx.balanceType !== 'personal_wallet' || tx.status !== 'pending') {
+      return res.status(409).json({ success: false, message: 'Only pending personal-wallet funding transactions can be verified.' });
+    }
+    if (!tx.reference) return res.status(400).json({ success: false, message: 'This transaction has no Paystack reference.' });
+    const payment = await verifyPaystackReference(tx.reference);
+    const paidAmount = roundMoney(Number(payment.amount) / 100);
+    const amountMatches = Number.isFinite(paidAmount) && paidAmount === roundMoney(tx.amount);
+    const currencyMatches = String(payment.currency || '').toUpperCase() === 'NGN';
+    const referenceMatches = String(payment.reference) === String(tx.reference);
+    const verified = String(payment.status || '').toLowerCase() === 'success' && amountMatches && currencyMatches && referenceMatches;
+    res.json({ success: true, verified, payment: {
+      status: payment.status, reference: payment.reference, amount: paidAmount,
+      currency: payment.currency, channel: payment.channel, paidAt: payment.paid_at,
+      gatewayResponse: payment.gateway_response, transactionId: payment.id,
+      customerEmail: payment.customer?.email || null
+    }, checks: { amountMatches, currencyMatches, referenceMatches },
+    transaction: { _id: tx._id, reference: tx.reference, amount: tx.amount, user: tx.user } });
+  } catch (error) {
+    console.error('[AdminFinance] Paystack verification:', error);
+    res.status(error.status || 500).json({ success: false, message: error.message || 'Paystack verification failed.' });
+  }
+});
+
+router.post('/transactions/:id/paystack/disposition', async (req, res) => {
+  const { decision, reason } = req.body || {};
+  const cleanReason = String(reason || '').trim().slice(0, 500);
+  if (!['credit_user', 'retain_platform'].includes(decision)) return res.status(400).json({ success: false, message: 'Choose whether to credit the user or retain the payment for ExamCompass.' });
+  if (cleanReason.length < 5) return res.status(400).json({ success: false, message: 'Enter a reason of at least 5 characters.' });
+  if (!validId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid transaction ID.' });
+  try {
+    const snapshot = await WalletTransaction.findById(req.params.id);
+    if (!snapshot) return res.status(404).json({ success: false, message: 'Transaction not found.' });
+    if (snapshot.type !== 'funding' || snapshot.balanceType !== 'personal_wallet' || snapshot.status !== 'pending') {
+      return res.status(409).json({ success: false, message: 'This transaction is no longer eligible for manual Paystack reconciliation.' });
+    }
+    // Re-query Paystack at commit time; never trust the earlier browser response.
+    const payment = await verifyPaystackReference(snapshot.reference);
+    const paidAmount = roundMoney(Number(payment.amount) / 100);
+    if (String(payment.status || '').toLowerCase() !== 'success' || paidAmount !== roundMoney(snapshot.amount) || String(payment.currency || '').toUpperCase() !== 'NGN' || String(payment.reference) !== String(snapshot.reference)) {
+      return res.status(409).json({ success: false, message: 'Paystack does not currently confirm a successful NGN payment matching this reference and amount. No account balance was changed.', paymentStatus: payment.status, verifiedAmount: paidAmount, verifiedCurrency: payment.currency });
+    }
+    const session = await mongoose.startSession();
+    let result;
+    try {
+      await session.withTransaction(async () => {
+        const tx = await WalletTransaction.findOne({ _id: snapshot._id, status: 'pending', type: 'funding' }).session(session);
+        if (!tx) { const e = new Error('This payment was already reconciled by another action. Refresh the ledger.'); e.status = 409; throw e; }
+        const wallet = await Wallet.findById(tx.wallet).session(session);
+        if (!wallet) { const e = new Error('Wallet record not found.'); e.status = 404; throw e; }
+        const before = { personalWalletBalance: Number(wallet.balance || 0), totalFunded: Number(wallet.totalFunded || 0) };
+        if (decision === 'credit_user') {
+          wallet.balance = roundMoney(wallet.balance + paidAmount);
+          wallet.totalFunded = roundMoney(wallet.totalFunded + paidAmount);
+          await wallet.save({ session });
+        }
+        tx.status = 'successful';
+        tx.completedAt = new Date();
+        tx.metadata = { ...(tx.metadata || {}), source: 'paystack_admin_reconciliation', paystackTransactionId: payment.id, channel: payment.channel, paidAt: payment.paid_at, paystackStatus: payment.status, reconciliation: decision, reconciledBy: String(actorId(req)), reconciliationReason: cleanReason, creditedToUser: decision === 'credit_user' };
+        await tx.save({ session });
+        const after = { personalWalletBalance: Number(wallet.balance || 0), totalFunded: Number(wallet.totalFunded || 0) };
+        await WalletAdminAudit.create([{
+          ...auditBase(req), targetUser: tx.user, action: 'paystack_payment_reconciled', bucket: decision === 'credit_user' ? 'personal_wallet' : 'platform_retained',
+          direction: decision === 'credit_user' ? 'credit' : 'none', amount: paidAmount, currency: 'NGN', reason: cleanReason, reference: tx.reference,
+          before, after, metadata: { transactionId: String(tx._id), decision, paystackTransactionId: payment.id, channel: payment.channel }
+        }], { session });
+        result = { transaction: tx, decision, before, after };
+      });
+    } finally { await session.endSession(); }
+    res.json({ success: true, message: decision === 'credit_user' ? 'Verified payment credited to the user’s personal wallet.' : 'Verified payment recorded as retained by ExamCompass; the user wallet was not credited.', ...result });
+  } catch (error) {
+    console.error('[AdminFinance] Paystack reconciliation:', error);
+    res.status(error.status || 500).json({ success: false, message: error.message || 'Unable to reconcile Paystack payment.' });
+  }
+});
+
 // GET /audit-logs — immutable admin-action history.
 router.get('/audit-logs', async (req, res) => {
   try {
