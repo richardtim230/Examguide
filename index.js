@@ -322,6 +322,7 @@ import taskActionsRouter from "./routes/taskActions.js";
 import coursesRouter from "./routes/courses.js";
 import subcoursesRouter from "./routes/subcourses.js";
 import rccgUsersRouter from "./routes/rccg_users.js";
+import adminWalletRoutes from './routes/adminWallet.js';
 
 
 router.post(
@@ -3742,6 +3743,7 @@ app.use("/api/exam-reports", examReportsRouter);
 app.use("/api/ai-practice", aiPracticeRoutes);
 app.use("/api/studypadi/ai", studypadiAiRoutes);
 app.use("/api/exam-set", examSetRoutes);
+app.use('/api/admin/wallet', adminWalletRoutes);
 app.use("/api/cbt-questions", cbtQuestionsRoutes);
 app.use("/api/theory-answers", theoryAnswersRoutes);
 app.use("/api/theory-attempts", theoryAttemptsRoutes);
