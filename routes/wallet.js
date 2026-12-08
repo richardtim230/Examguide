@@ -234,12 +234,35 @@ async function completeFunding(reference) {
     throw error;
   }
 
-  const paidNaira = naira(Number(payment.amount) / 100);
-  if (paidNaira !== naira(tx.amount)) {
-    const error = new Error("Verified payment amount does not match the wallet funding request.");
+  // Paystack may charge the customer a gateway fee on top of the amount
+  // requested for the wallet. The verified gross amount must cover the request,
+  // but only the originally requested amount is ever credited to the wallet.
+  const actualAmountCharged = naira(Number(payment.amount) / 100);
+  const requestedAmount = naira(tx.amount);
+
+  if (!Number.isFinite(actualAmountCharged) || actualAmountCharged <= 0) {
+    const error = new Error("Paystack returned an invalid verified payment amount.");
     error.status = 409;
     throw error;
   }
+  if (actualAmountCharged < requestedAmount) {
+    const error = new Error("Verified payment amount is less than the requested wallet funding amount.");
+    error.status = 409;
+    throw error;
+  }
+
+  // Guard against treating an arbitrary overpayment as a gateway fee.
+  // Override with PAYSTACK_MAX_WALLET_FEE_PERCENT if Paystack's fee policy
+  // for this account changes. A small fixed allowance handles rounding/minimums.
+  const maxGatewayFeePercent = Number(process.env.PAYSTACK_MAX_WALLET_FEE_PERCENT || 5);
+  const maxGatewayFee = naira((requestedAmount * maxGatewayFeePercent / 100) + 100);
+  const gatewayFee = naira(actualAmountCharged - requestedAmount);
+  if (!Number.isFinite(maxGatewayFeePercent) || maxGatewayFeePercent < 0 || gatewayFee > maxGatewayFee) {
+    const error = new Error("Verified payment exceeds the allowed Paystack gateway-fee tolerance. Please contact support.");
+    error.status = 409;
+    throw error;
+  }
+
   if (payment.currency && payment.currency !== "NGN") {
     const error = new Error("Only NGN payments are accepted for this wallet.");
     error.status = 400;
@@ -258,8 +281,8 @@ async function completeFunding(reference) {
       }
       const wallet = await Wallet.findById(currentTx.wallet).session(session);
       if (!wallet) throw new Error("Wallet record not found.");
-      wallet.balance = naira(wallet.balance + paidNaira);
-      wallet.totalFunded = naira(wallet.totalFunded + paidNaira);
+      wallet.balance = naira(wallet.balance + requestedAmount);
+      wallet.totalFunded = naira(wallet.totalFunded + requestedAmount);
       await wallet.save({ session });
 
       currentTx.status = "successful";
@@ -268,7 +291,11 @@ async function completeFunding(reference) {
         ...currentTx.metadata,
         paystackTransactionId: payment.id,
         channel: payment.channel,
-        paidAt: payment.paid_at
+        paidAt: payment.paid_at,
+        requestedAmount,
+        actualAmountCharged,
+        gatewayFee,
+        walletCredit: requestedAmount
       };
       await currentTx.save({ session });
       result = { alreadyProcessed: false, transaction: currentTx };
