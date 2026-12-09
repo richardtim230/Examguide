@@ -419,6 +419,7 @@ app.use((req, res, next) => {
     res.cookie('device_id', deviceId, {
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production', // only over HTTPS in prod
+      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
       maxAge: 1000 * 60 * 60 * 24 * 365 * 5 // 5 years
     });
     req.cookies.device_id = deviceId; // so it's available during this request
@@ -1342,6 +1343,170 @@ app.get('/api/proxy', async (req, res) => {
     res.status(500).json({ message: "Server error" });
   }
 });
+// ===== GOOGLE SIGN-IN / REGISTRATION =====
+// Configure GOOGLE_CLIENT_ID in the backend environment. The browser receives
+// only this public OAuth client ID; Google ID tokens are verified server-side.
+app.get('/api/auth/google/config', (req, res) => {
+  if (!process.env.GOOGLE_CLIENT_ID) {
+    return res.status(503).json({ success: false, message: 'Google sign-in is not configured yet.' });
+  }
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true, clientId: process.env.GOOGLE_CLIENT_ID });
+});
+
+app.post('/api/auth/google', async (req, res) => {
+  try {
+    const { credential, mode = 'login' } = req.body || {};
+    if (!process.env.GOOGLE_CLIENT_ID) {
+      return res.status(503).json({ success: false, message: 'Google sign-in is not configured on the server.' });
+    }
+    if (!credential || typeof credential !== 'string' || credential.length > 10000) {
+      return res.status(400).json({ success: false, message: 'A valid Google credential is required.' });
+    }
+    if (!['login', 'register'].includes(mode)) {
+      return res.status(400).json({ success: false, message: 'Invalid Google authentication mode.' });
+    }
+
+    // Google validates the token signature and expiry at tokeninfo. We still
+    // enforce our own audience, issuer and verified-email checks below.
+    const googleResponse = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`);
+    const googleProfile = await googleResponse.json();
+    if (!googleResponse.ok || googleProfile.aud !== process.env.GOOGLE_CLIENT_ID ||
+        !['accounts.google.com', 'https://accounts.google.com'].includes(googleProfile.iss) ||
+        String(googleProfile.email_verified).toLowerCase() !== 'true' ||
+        !googleProfile.email || !googleProfile.sub || Number(googleProfile.exp) * 1000 <= Date.now()) {
+      return res.status(401).json({ success: false, message: 'Google could not verify this account. Please try again.' });
+    }
+
+    const email = String(googleProfile.email).trim().toLowerCase();
+    let user = await User.findOne({ email });
+    let isNewUser = false;
+
+    if (!user && mode === 'login') {
+      return res.status(404).json({ success: false, message: 'No ExamGuard account is linked to this Google email. Switch to Register to create one.' });
+    }
+
+    if (!user) {
+      const deviceId = req.cookies?.device_id;
+      if (!deviceId) {
+        return res.status(400).json({ success: false, message: 'Your device could not be identified. Enable cookies and reload the page.' });
+      }
+      const priorDeviceRegistration = await DeviceRegistration.findOne({ deviceId });
+      if (priorDeviceRegistration) {
+        return res.status(403).json({ success: false, message: 'This device has already been used to register an account. Please sign in with your existing account.' });
+      }
+
+      // Google registration keeps the same required academic profile details
+      // as the regular registration form; the Google account supplies name/email.
+      const { faculty, department, level, phone, institution, userType, ref } = req.body || {};
+      if (!faculty || !department || !level || !phone) {
+        return res.status(400).json({ success: false, message: 'Complete Faculty, Department, Level and Phone Number on the Register tab before continuing with Google.' });
+      }
+
+      const facultyDoc = await Faculty.findById(faculty);
+      if (!facultyDoc) return res.status(400).json({ success: false, message: 'Please select a valid faculty.' });
+      const departmentDoc = await Department.findById(department);
+      if (!departmentDoc) return res.status(400).json({ success: false, message: 'Please select a valid department.' });
+
+      let institutionDoc = null;
+      if (institution) {
+        if (/^[0-9a-fA-F]{24}$/.test(String(institution))) {
+          institutionDoc = await Institution.findById(institution);
+        } else {
+          const institutionName = String(institution).trim();
+          institutionDoc = await Institution.findOne({ name: institutionName }).collation({ locale: 'en', strength: 2 }).exec();
+        }
+      }
+
+      const allowedUserTypes = ['student', 'post_utme', 'alumni', 'staff', 'guest'];
+      const finalUserType = allowedUserTypes.includes(userType) ? userType : 'student';
+      const baseUsername = (email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 18) || 'googleuser');
+      let username = baseUsername;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const exists = await User.findOne({ username });
+        if (!exists) break;
+        username = `${baseUsername}${crypto.randomBytes(3).toString('hex')}`;
+      }
+      if (await User.findOne({ username })) {
+        return res.status(409).json({ success: false, message: 'Could not generate a unique username. Please contact support.' });
+      }
+
+      const randomPassword = crypto.randomBytes(48).toString('hex');
+      const hashedPassword = await bcrypt.hash(randomPassword, 12);
+      user = new User({
+        username,
+        password: hashedPassword,
+        role: 'student',
+        userType: finalUserType,
+        fullname: String(req.body.fullname || googleProfile.name || email.split('@')[0]).trim().slice(0, 120),
+        email,
+        emailVerified: true,
+        emailVerificationToken: '',
+        profilePic: googleProfile.picture || '',
+        faculty: facultyDoc._id,
+        department: departmentDoc._id,
+        level: String(level).trim(),
+        phone: String(phone).trim(),
+        institution: institutionDoc?._id
+      });
+      await user.save();
+      await DeviceRegistration.create({ deviceId, userId: user._id });
+      isNewUser = true;
+
+      // Preserve the existing referral reward behaviour for Google registrations.
+      if (typeof ref === 'string' && ref.trim()) {
+        try {
+          const rawRef = ref.trim();
+          let referrer = /^[0-9a-fA-F]{24}$/.test(rawRef) ? await User.findById(rawRef) : null;
+          if (!referrer) referrer = await User.findOne({ referralCode: rawRef.toUpperCase() });
+          if (referrer && String(referrer._id) !== String(user._id)) {
+            const updatedReferrer = await User.findOneAndUpdate(
+              { _id: referrer._id, referrals: { $ne: user._id } },
+              { $inc: { creditPoints: 10, totalReferrals: 1 }, $addToSet: { referrals: user._id },
+                $push: { 'rewardHistory.referrals': { referredUser: user._id, points: 10, date: new Date() } } },
+              { new: true }
+            );
+            if (updatedReferrer) {
+              user.referredBy = referrer._id;
+              await user.save();
+            }
+          }
+        } catch (refError) {
+          console.error('[GoogleAuth] Referral processing failed:', refError);
+        }
+      }
+    }
+
+    if (user.active === false) {
+      return res.status(403).json({ success: false, message: 'This account is not yet activated. Please contact an administrator.' });
+    }
+
+    // A verified Google email is sufficient to verify an existing matching account.
+    if (!user.emailVerified) {
+      user.emailVerified = true;
+      user.emailVerificationToken = '';
+      await user.save();
+    }
+
+    const token = jwt.sign(
+      { username: user.username, id: user._id, role: user.role },
+      process.env.JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+    const safeUser = await User.findById(user._id)
+      .select('-password -emailVerificationToken -resetPasswordCode -resetPasswordCodeExpires')
+      .lean();
+
+    return res.json({ success: true, token, user: safeUser, isNewUser, message: isNewUser ? 'Google account registered successfully.' : 'Google sign-in successful.' });
+  } catch (error) {
+    console.error('[GoogleAuth] Authentication error:', error);
+    if (error?.code === 11000) {
+      return res.status(409).json({ success: false, message: 'An account with this Google email or username already exists. Please try signing in.' });
+    }
+    return res.status(500).json({ success: false, message: 'Unable to complete Google sign-in. Please try again.' });
+  }
+});
+
 // --- AI Question Generator/Converter Endpoint using Gemini API ---
 app.post('/api/ai-questions', async (req, res) => {
   const { type, topic, number, faculty, department, text } = req.body;
