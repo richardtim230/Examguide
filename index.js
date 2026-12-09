@@ -1400,7 +1400,7 @@ app.post('/api/auth/google', async (req, res) => {
       // as the regular registration form; the Google account supplies name/email.
       const { faculty, department, level, phone, institution, userType, ref } = req.body || {};
       if (!faculty || !department || !level || !phone) {
-        return res.status(400).json({ success: false, message: 'Complete Faculty, Department, Level and Phone Number on the Register tab before continuing with Google.' });
+        return res.status(400).json({ success: false, code: 'GOOGLE_PROFILE_REQUIRED', message: 'Complete your Faculty, Department, Level and Phone Number to finish Google registration.' });
       }
 
       const facultyDoc = await Faculty.findById(faculty);
