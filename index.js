@@ -1382,18 +1382,9 @@ app.post('/api/auth/google', async (req, res) => {
     let user = await User.findOne({ email });
     let isNewUser = false;
 
-    // If this Google email is not registered, always ask the frontend to
-    // collect the required profile details. This avoids trapping users on
-    // the old login-only response when the Register tab was active but the
-    // tab state was lost while Google's account picker was open.
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        code: 'GOOGLE_PROFILE_REQUIRED',
-        message: 'Complete your details to create your ExamGuard account.'
-      });
-    }
-
+    // If the email is new, continue into the registration branch below.
+    // A first request (without academic details) returns GOOGLE_PROFILE_REQUIRED;
+    // the frontend then collects the details and retries with the same credential.
     if (!user) {
       const deviceId = req.cookies?.device_id;
       if (!deviceId) {
