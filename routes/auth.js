@@ -196,6 +196,179 @@ if (!profilePicUrl && faceImageUrl) {
   }
 });
 
+
+// Google Sign-In / Sign-Up.
+// The ID token is verified with Google's tokeninfo endpoint on the server;
+// never trust profile details supplied separately by the browser.
+router.post("/google", async (req, res) => {
+  try {
+    const { credential, ref } = req.body || {};
+    const googleClientId = process.env.GOOGLE_CLIENT_ID;
+
+    if (!googleClientId) {
+      return res.status(503).json({
+        message: "Google sign-in is not configured on the server. Set GOOGLE_CLIENT_ID."
+      });
+    }
+
+    if (!credential || typeof credential !== "string") {
+      return res.status(400).json({ message: "Google credential is missing." });
+    }
+
+    const verifyResponse = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`,
+      { signal: AbortSignal.timeout(10000) }
+    );
+
+    if (!verifyResponse.ok) {
+      return res.status(401).json({ message: "Google credential is invalid or expired." });
+    }
+
+    const googleProfile = await verifyResponse.json();
+    const validIssuer = [
+      "accounts.google.com",
+      "https://accounts.google.com"
+    ].includes(googleProfile.iss);
+
+    if (
+      googleProfile.aud !== googleClientId ||
+      !validIssuer ||
+      !googleProfile.sub ||
+      !googleProfile.email ||
+      String(googleProfile.email_verified).toLowerCase() !== "true" ||
+      !googleProfile.exp ||
+      Number(googleProfile.exp) * 1000 <= Date.now()
+    ) {
+      return res.status(401).json({
+        message: "Google account could not be verified. Please try again."
+      });
+    }
+
+    const email = String(googleProfile.email).trim().toLowerCase();
+    const googleId = String(googleProfile.sub);
+    const profileName = String(googleProfile.name || "").trim();
+    const profilePicture = String(googleProfile.picture || "").trim();
+
+    // Prefer an already-linked Google identity, then safely match a verified email.
+    let user = await User.findOne({ "meta.googleId": googleId }).exec();
+    if (!user) {
+      user = await User.findOne({ email }).exec();
+    }
+
+    let isNewUser = false;
+
+    if (user) {
+      const existingGoogleId = user.meta?.googleId;
+      if (existingGoogleId && String(existingGoogleId) !== googleId) {
+        return res.status(409).json({
+          message: "This email is already linked to a different Google account. Please use your existing sign-in method."
+        });
+      }
+
+      user.meta = {
+        ...(user.meta && typeof user.meta === "object" ? user.meta : {}),
+        googleId,
+        googleEmail: email
+      };
+      user.emailVerified = true;
+
+      if (!user.fullname && profileName) user.fullname = profileName;
+      if (!user.profilePic && profilePicture) user.profilePic = profilePicture;
+    } else {
+      isNewUser = true;
+
+      // User.password is required by the existing schema. Generate an unknown,
+      // high-entropy password so Google users can authenticate only through Google
+      // unless they later use the platform's password-reset flow.
+      const randomPassword = crypto.randomBytes(48).toString("hex");
+      const hashedPassword = await bcrypt.hash(randomPassword, 12);
+
+      const baseUsername = (email.split("@")[0] || "googleuser")
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]/g, "")
+        .slice(0, 24) || "googleuser";
+
+      let username = baseUsername;
+      let suffix = 0;
+      while (await User.exists({ username })) {
+        suffix += 1;
+        username = `${baseUsername.slice(0, 20)}${suffix}`;
+      }
+
+      user = new User({
+        fullname: profileName,
+        username,
+        email,
+        password: hashedPassword,
+        emailVerified: true,
+        profilePic: profilePicture,
+        role: "student",
+        userType: "student",
+        active: true,
+        meta: {
+          googleId,
+          googleEmail: email,
+          googleName: profileName,
+          googlePicture: profilePicture
+        }
+      });
+
+      await user.save();
+
+      // Preserve referral attribution when a new user arrives through a referral URL.
+      if (typeof ref === "string" && ref.trim()) {
+        const rawRef = ref.trim();
+        let referrer = null;
+
+        if (/^[0-9a-fA-F]{24}$/.test(rawRef)) {
+          referrer = await User.findById(rawRef).exec();
+        }
+        if (!referrer) {
+          referrer = await User.findOne({
+            referralCode: rawRef.toUpperCase()
+          }).exec();
+        }
+
+        if (referrer && String(referrer._id) !== String(user._id)) {
+          const updatedReferrer = await User.findOneAndUpdate(
+            { _id: referrer._id, referrals: { $ne: user._id } },
+            {
+              $inc: { creditPoints: 10, totalReferrals: 1 },
+              $addToSet: { referrals: user._id }
+            },
+            { new: true }
+          ).exec();
+
+          if (updatedReferrer) {
+            user.referredBy = referrer._id;
+            await user.save();
+          }
+        }
+      }
+    }
+
+    user.lastLoginAt = new Date();
+    await user.save();
+
+    const token = jwt.sign(
+      { id: user._id, username: user.username, role: user.role },
+      JWT_SECRET,
+      { expiresIn: JWT_EXPIRES }
+    );
+
+    return res.json({
+      token,
+      user: user.toJSON(),
+      isNewUser
+    });
+  } catch (err) {
+    console.error("Google authentication error:", err);
+    return res.status(500).json({
+      message: "Google sign-in failed. Please try again."
+    });
+  }
+});
+
 router.post("/login", async (req, res) => {
   try {
     const { username, password } = req.body;
