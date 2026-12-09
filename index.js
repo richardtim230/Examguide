@@ -1382,8 +1382,16 @@ app.post('/api/auth/google', async (req, res) => {
     let user = await User.findOne({ email });
     let isNewUser = false;
 
-    if (!user && mode === 'login') {
-      return res.status(404).json({ success: false, message: 'No ExamGuard account is linked to this Google email. Switch to Register to create one.' });
+    // If this Google email is not registered, always ask the frontend to
+    // collect the required profile details. This avoids trapping users on
+    // the old login-only response when the Register tab was active but the
+    // tab state was lost while Google's account picker was open.
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        code: 'GOOGLE_PROFILE_REQUIRED',
+        message: 'Complete your details to create your ExamGuard account.'
+      });
     }
 
     if (!user) {
