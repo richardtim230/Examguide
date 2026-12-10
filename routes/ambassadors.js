@@ -167,11 +167,23 @@ router.get("/dashboard", authMiddleware, async (req, res) => {
       .lean();
     if (!user) return res.status(404).json({ message: "Ambassador account not found." });
 
+    // A referral is a student account whose own referredBy field points to
+    // the currently signed-in ambassador. Do not use an unscoped User.find()
+    // or the ambassador's general referrals array as the source of truth.
+    const referralFilter = {
+      role: "student",
+      referredBy: user._id
+    };
+
     const [totalReferrals, activeReferrals, recentReferrals] = await Promise.all([
-      User.countDocuments({ referredBy: user._id }),
-      User.countDocuments({ referredBy: user._id, active: true, status: { $in: ["active", "approved"] } }),
-      User.find({ referredBy: user._id })
-        .select("fullname username createdAt")
+      User.countDocuments(referralFilter),
+      User.countDocuments({
+        ...referralFilter,
+        active: true,
+        status: { $in: ["active", "approved"] }
+      }),
+      User.find(referralFilter)
+        .select("fullname username createdAt status active")
         .sort({ createdAt: -1 })
         .limit(8)
         .lean()
@@ -204,6 +216,32 @@ router.get("/dashboard", authMiddleware, async (req, res) => {
   } catch (error) {
     console.error("Ambassador dashboard error:", error);
     return res.status(500).json({ message: "Unable to load ambassador dashboard." });
+  }
+});
+
+// Admin application queue. Only administrators can view applicant records.
+router.get("/admin/applications", authMiddleware, async (req, res) => {
+  try {
+    if (!["admin", "superadmin"].includes(req.user?.role)) {
+      return res.status(403).json({ message: "Administrator access required." });
+    }
+    const requestedStatus = clean(req.query.status, 20).toLowerCase();
+    const allowedStatuses = ["pending", "approved", "rejected", "all"];
+    const status = allowedStatuses.includes(requestedStatus) ? requestedStatus : "pending";
+    const search = clean(req.query.search, 100);
+    const query = { role: { $in: ["ambassador", "pending_ambassador"] } };
+    if (status !== "all") query["meta.ambassador.applicationStatus"] = status;
+    if (search) {
+      const regex = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+      query.$or = [{ fullname: regex }, { username: regex }, { email: regex }, { "meta.ambassador.institutionName": regex }, { "meta.ambassador.campus": regex }];
+    }
+    const applicants = await User.find(query)
+      .select("fullname username email phone role status approved active createdAt meta.ambassador.institutionName meta.ambassador.campus meta.ambassador.department meta.ambassador.studyLevel meta.ambassador.motivation meta.ambassador.applicationStatus meta.ambassador.appliedAt meta.ambassador.consentAccepted meta.ambassador.guardianConsent meta.ambassador.reviewedAt")
+      .sort({ createdAt: -1 }).limit(200).lean();
+    return res.json({ success: true, applications: applicants, total: applicants.length, status });
+  } catch (error) {
+    console.error("Ambassador application queue error:", error);
+    return res.status(500).json({ message: "Unable to load ambassador applications." });
   }
 });
 
