@@ -27,6 +27,44 @@ function looksLikeObjectId(v) {
   return typeof v === "string" && /^[0-9a-fA-F]{24}$/.test(v);
 }
 
+// Resolve only active, approved ambassadors. Ordinary users must never be
+// counted as ambassador referrals.
+async function findApprovedAmbassador(ref) {
+  if (typeof ref !== "string" || !ref.trim()) return null;
+
+  return User.findOne({
+    referralCode: ref.trim().toUpperCase(),
+    role: "ambassador",
+    approved: true,
+    active: true
+  }).select("_id referralCode").exec();
+}
+
+// Keep both sides of the referral relationship consistent:
+// student.referredBy -> ambassador._id, and ambassador.referrals contains student._id.
+async function recordAmbassadorReferral(ambassadorId, studentId) {
+  if (!ambassadorId || !studentId || String(ambassadorId) === String(studentId)) {
+    return false;
+  }
+
+  const updated = await User.findOneAndUpdate(
+    {
+      _id: ambassadorId,
+      role: "ambassador",
+      approved: true,
+      active: true,
+      referrals: { $ne: studentId }
+    },
+    {
+      $addToSet: { referrals: studentId },
+      $inc: { totalReferrals: 1 }
+    },
+    { new: true }
+  ).exec();
+
+  return Boolean(updated);
+}
+
 router.post("/register", uploadMultiple, async (req, res) => {
   try {
     const deviceId = req.cookies?.device_id;
@@ -160,6 +198,11 @@ if (!profilePicUrl && faceImageUrl) {
     const hashed = await bcrypt.hash(password, 12);
     const encryptedTemplate = encryptDescriptor(JSON.stringify(capturedTemplate));
 
+    // Attribute this new student only when the supplied code belongs to an
+    // approved ambassador. The referral code is never trusted as a user ID.
+    const referralAmbassador =
+      (role || "student") === "student" ? await findApprovedAmbassador(ref) : null;
+
     const userPayload = {
       username,
       password: hashed,
@@ -180,14 +223,18 @@ if (!profilePicUrl && faceImageUrl) {
       emailVerified: false,
       emailVerificationToken: crypto.randomBytes(32).toString("hex"),
       userType: userType || "student",
-      institution: institutionDoc ? institutionDoc._id : undefined
+      institution: institutionDoc ? institutionDoc._id : undefined,
+      referredBy: referralAmbassador ? referralAmbassador._id : undefined
     };
 
     const user = new User(userPayload);
     await user.save();
-    await DeviceRegistration.create({ deviceId, userId: user._id });
 
-    // referral and email logic should be executed by caller or re-used here as needed
+    if (referralAmbassador) {
+      await recordAmbassadorReferral(referralAmbassador._id, user._id);
+    }
+
+    await DeviceRegistration.create({ deviceId, userId: user._id });
 
     return res.status(201).json({ message: "Registration successful. Face enrollment complete.", verificationScore: normalizedScore, profilePic: profilePicUrl, faceRegistered: true });
   } catch (err) {
@@ -315,35 +362,13 @@ router.post("/google", async (req, res) => {
 
       await user.save();
 
-      // Preserve referral attribution when a new user arrives through a referral URL.
-      if (typeof ref === "string" && ref.trim()) {
-        const rawRef = ref.trim();
-        let referrer = null;
-
-        if (/^[0-9a-fA-F]{24}$/.test(rawRef)) {
-          referrer = await User.findById(rawRef).exec();
-        }
-        if (!referrer) {
-          referrer = await User.findOne({
-            referralCode: rawRef.toUpperCase()
-          }).exec();
-        }
-
-        if (referrer && String(referrer._id) !== String(user._id)) {
-          const updatedReferrer = await User.findOneAndUpdate(
-            { _id: referrer._id, referrals: { $ne: user._id } },
-            {
-              $inc: { creditPoints: 10, totalReferrals: 1 },
-              $addToSet: { referrals: user._id }
-            },
-            { new: true }
-          ).exec();
-
-          if (updatedReferrer) {
-            user.referredBy = referrer._id;
-            await user.save();
-          }
-        }
+      // Preserve referral attribution only for a newly created student and
+      // only when the code belongs to an approved ambassador.
+      const referralAmbassador = await findApprovedAmbassador(ref);
+      if (referralAmbassador && String(referralAmbassador._id) !== String(user._id)) {
+        user.referredBy = referralAmbassador._id;
+        await user.save();
+        await recordAmbassadorReferral(referralAmbassador._id, user._id);
       }
     }
 
