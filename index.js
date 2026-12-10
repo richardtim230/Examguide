@@ -260,6 +260,7 @@ import accountSettingsRouter from './routes/accountSettings.js';
 import taxonomyRoutes from './routes/taxonomy.js';
 import buyerDashboardRoutes from "./routes/buyerDashboard.js";
 import User from "./models/User.js";
+import ambassadorRoutes from "./routes/ambassadors.js";
 import resourcesRoutes from "./routes/resources.js";
 import Progress from "./models/Progress.js";
 import { authenticate, authorizeRole } from "./middleware/authenticate.js";
@@ -3936,6 +3937,7 @@ app.use("/api/subcourses", subcoursesRouter); // new subcourses endpoints
 app.use("/api/publishers", publishersRouter);
 app.use("/api/schools", schoolRegistrationRoutes);
 app.use('/api', assignmentsRouter);
+app.use("/api/ambassadors", ambassadorRoutes);
 app.use("/api/wallet", walletRoutes);
 app.use("/api/banks", banksRoutes);
 app.use("/api/rccg/users", rccgUsersRouter);
