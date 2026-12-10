@@ -35,6 +35,7 @@ async function findApprovedAmbassador(ref) {
   return User.findOne({
     referralCode: ref.trim().toUpperCase(),
     role: "ambassador",
+    status: "approved",
     approved: true,
     active: true
   }).select("_id referralCode").exec();
@@ -51,6 +52,7 @@ async function recordAmbassadorReferral(ambassadorId, studentId) {
     {
       _id: ambassadorId,
       role: "ambassador",
+      status: "approved",
       approved: true,
       active: true,
       referrals: { $ne: studentId }
@@ -231,7 +233,13 @@ if (!profilePicUrl && faceImageUrl) {
     await user.save();
 
     if (referralAmbassador) {
-      await recordAmbassadorReferral(referralAmbassador._id, user._id);
+      try {
+        await recordAmbassadorReferral(referralAmbassador._id, user._id);
+      } catch (referralError) {
+        // Do not turn a successful student registration into a failed response.
+        // The student's referredBy field is saved and can be reconciled later.
+        console.error("Ambassador referral sync error:", referralError);
+      }
     }
 
     await DeviceRegistration.create({ deviceId, userId: user._id });
@@ -368,7 +376,12 @@ router.post("/google", async (req, res) => {
       if (referralAmbassador && String(referralAmbassador._id) !== String(user._id)) {
         user.referredBy = referralAmbassador._id;
         await user.save();
-        await recordAmbassadorReferral(referralAmbassador._id, user._id);
+        try {
+          await recordAmbassadorReferral(referralAmbassador._id, user._id);
+        } catch (referralError) {
+          // Preserve Google sign-in even if the ambassador-side counter sync fails.
+          console.error("Google ambassador referral sync error:", referralError);
+        }
       }
     }
 
