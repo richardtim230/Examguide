@@ -150,6 +150,8 @@ const UserSchema = new Schema({
       "student",
       "tutor",
       "blogger",
+      "ambassador",
+      "pending_ambassador",
       "publisher",
       "pending_publisher",
       "pending_blogger",
