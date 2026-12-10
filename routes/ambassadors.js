@@ -167,12 +167,18 @@ router.get("/dashboard", authMiddleware, async (req, res) => {
       .lean();
     if (!user) return res.status(404).json({ message: "Ambassador account not found." });
 
-    // A referral is a student account whose own referredBy field points to
-    // the currently signed-in ambassador. Do not use an unscoped User.find()
-    // or the ambassador's general referrals array as the source of truth.
+    // Require BOTH sides of the relationship to agree:
+    // 1) the student's referredBy points to this ambassador; and
+    // 2) the student's ID exists in this ambassador's referrals array.
+    // This prevents legacy/bad referredBy values from exposing unrelated students.
+    const recordedReferralIds = Array.isArray(user.referrals)
+      ? user.referrals
+      : [];
+
     const referralFilter = {
       role: "student",
-      referredBy: user._id
+      referredBy: user._id,
+      _id: { $in: recordedReferralIds }
     };
 
     const [totalReferrals, activeReferrals, recentReferrals] = await Promise.all([
