@@ -3,6 +3,7 @@
 import express from "express";
 import ExamSet from "../models/ExamSet.js";
 import CbtQuestion from "../models/CbtQuestion.js";
+import ExamReport from "../models/ExamReport.js";
 import { authenticate } from "../middleware/authenticate.js";
 import { sendNotificationToAllUsers } from "../services/notificationService.js";
 
@@ -353,6 +354,92 @@ router.get("/by-access", async (req, res) => {
 
     res.status(500).json({
       error: e.message
+    });
+  }
+});
+
+
+/**
+ * Public leaderboard for completed CBT/mock exams created from ExamSets.
+ * GET /api/exam-set/leaderboard?limit=10
+ *
+ * A student appears only once, using their highest percentage across eligible
+ * exam sets. Ties are broken by shorter time spent, then earlier submission.
+ */
+router.get("/leaderboard", async (req, res) => {
+  try {
+    const requestedLimit = Number.parseInt(req.query.limit, 10);
+    const limit = Math.min(Math.max(requestedLimit || 10, 1), 50);
+
+    const eligibleExamSets = await ExamSet.find({
+      examType: { $in: ["cbt", "mock", "CBT", "MOCK"] }
+    })
+      .select("_id subject title examType")
+      .lean();
+
+    if (!eligibleExamSets.length) {
+      return res.json({ leaderboard: [], topScorers: [], total: 0 });
+    }
+
+    const examSetIds = eligibleExamSets.map(set => set._id);
+    const examSetById = new Map(
+      eligibleExamSets.map(set => [String(set._id), set])
+    );
+
+    const reports = await ExamReport.find({
+      examSetId: { $in: examSetIds },
+      status: "submitted",
+      percentage: { $type: "number" },
+      userId: { $ne: null }
+    })
+      .sort({ percentage: -1, timeSpent: 1, createdAt: 1 })
+      .populate("userId", "fullname username profilePic")
+      .select("userId examSetId score percentage correctAnswers totalQuestions timeSpent createdAt")
+      .lean();
+
+    // Keep only each student's best completed attempt across all eligible sets.
+    const bestByStudent = new Map();
+
+    for (const report of reports) {
+      const student = report.userId;
+      if (!student?._id) continue;
+
+      const studentId = String(student._id);
+      if (bestByStudent.has(studentId)) continue;
+
+      const examSet = examSetById.get(String(report.examSetId));
+      if (!examSet) continue;
+
+      bestByStudent.set(studentId, {
+        id: studentId,
+        fullname: student.fullname || student.username || "Student",
+        username: student.username || "",
+        profilePic: student.profilePic || "",
+        score: Number(report.score ?? report.percentage),
+        percentage: Number(report.percentage),
+        correctAnswers: Number(report.correctAnswers || 0),
+        totalQuestions: Number(report.totalQuestions || 0),
+        timeSpent: Number(report.timeSpent || 0),
+        exam: examSet.title || examSet.subject || "Mock Exam",
+        subject: examSet.subject || "",
+        examSetId: String(examSet._id),
+        submittedAt: report.createdAt || null
+      });
+    }
+
+    const leaderboard = [...bestByStudent.values()]
+      .slice(0, limit)
+      .map((entry, index) => ({ rank: index + 1, ...entry }));
+
+    return res.json({
+      leaderboard,
+      topScorers: leaderboard,
+      total: bestByStudent.size
+    });
+  } catch (e) {
+    console.error("Fetch mock exam leaderboard error:", e);
+    return res.status(500).json({
+      error: "Unable to load leaderboard"
     });
   }
 });
