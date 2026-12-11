@@ -360,11 +360,10 @@ router.get("/by-access", async (req, res) => {
 
 
 /**
- * Public leaderboard for completed CBT/mock exams created from ExamSets.
+ * Cumulative student leaderboard and automatic achievement ranks.
  * GET /api/exam-set/leaderboard?limit=10
- *
- * A student appears only once, using their highest percentage across eligible
- * exam sets. Ties are broken by shorter time spent, then earlier submission.
+ * Counts each completed submitted mock/CBT attempt once per attemptId.
+ * Ranking priority: tests completed, cumulative percentage points, average percentage.
  */
 router.get("/leaderboard", async (req, res) => {
   try {
@@ -372,78 +371,121 @@ router.get("/leaderboard", async (req, res) => {
     const limit = Math.min(Math.max(requestedLimit || 10, 1), 50);
 
     const eligibleExamSets = await ExamSet.find({
-      examType: { $in: ["cbt", "mock", "CBT", "MOCK"] }
-    })
-      .select("_id subject title examType")
-      .lean();
+      examType: { $in: ["cbt", "mock", "CBT", "MOCK", "Cbt", "Mock"] }
+    }).select("_id subject title examType").lean();
 
     if (!eligibleExamSets.length) {
-      return res.json({ leaderboard: [], topScorers: [], total: 0 });
+      return res.json({ leaderboard: [], topScorers: [], total: 0, rankingTiers: getRankingTiers() });
     }
 
     const examSetIds = eligibleExamSets.map(set => set._id);
-    const examSetById = new Map(
-      eligibleExamSets.map(set => [String(set._id), set])
-    );
+    const examSetById = new Map(eligibleExamSets.map(set => [String(set._id), set]));
 
     const reports = await ExamReport.find({
       examSetId: { $in: examSetIds },
       status: "submitted",
       percentage: { $type: "number" },
-      userId: { $ne: null }
+      userId: { $ne: null },
+      attemptId: { $exists: true, $ne: "" }
     })
-      .sort({ percentage: -1, timeSpent: 1, createdAt: 1 })
+      .sort({ createdAt: -1 })
       .populate("userId", "fullname username profilePic")
-      .select("userId examSetId score percentage correctAnswers totalQuestions timeSpent createdAt")
+      .select("userId examSetId attemptId score percentage correctAnswers totalQuestions timeSpent createdAt")
       .lean();
 
-    // Keep only each student's best completed attempt across all eligible sets.
-    const bestByStudent = new Map();
+    const students = new Map();
+    const seenAttempts = new Set();
 
     for (const report of reports) {
       const student = report.userId;
       if (!student?._id) continue;
-
       const studentId = String(student._id);
-      if (bestByStudent.has(studentId)) continue;
+      const attemptKey = `${studentId}:${String(report.attemptId)}`;
+      if (seenAttempts.has(attemptKey)) continue;
+      seenAttempts.add(attemptKey);
 
       const examSet = examSetById.get(String(report.examSetId));
       if (!examSet) continue;
+      const percentage = Number(report.percentage);
+      if (!Number.isFinite(percentage)) continue;
 
-      bestByStudent.set(studentId, {
-        id: studentId,
-        fullname: student.fullname || student.username || "Student",
-        username: student.username || "",
-        profilePic: student.profilePic || "",
-        score: Number(report.score ?? report.percentage),
-        percentage: Number(report.percentage),
-        correctAnswers: Number(report.correctAnswers || 0),
-        totalQuestions: Number(report.totalQuestions || 0),
-        timeSpent: Number(report.timeSpent || 0),
-        exam: examSet.title || examSet.subject || "Mock Exam",
-        subject: examSet.subject || "",
-        examSetId: String(examSet._id),
-        submittedAt: report.createdAt || null
-      });
+      if (!students.has(studentId)) {
+        students.set(studentId, {
+          id: studentId,
+          fullname: student.fullname || student.username || "Student",
+          username: student.username || "",
+          profilePic: student.profilePic || "",
+          testsTaken: 0,
+          cumulativeScore: 0,
+          averageScore: 0,
+          totalCorrectAnswers: 0,
+          totalQuestions: 0,
+          latestTestAt: report.createdAt || null
+        });
+      }
+
+      const entry = students.get(studentId);
+      entry.testsTaken += 1;
+      entry.cumulativeScore += percentage;
+      entry.totalCorrectAnswers += Number(report.correctAnswers || 0);
+      entry.totalQuestions += Number(report.totalQuestions || 0);
     }
 
-    const leaderboard = [...bestByStudent.values()]
-      .slice(0, limit)
-      .map((entry, index) => ({ rank: index + 1, ...entry }));
+    const allStudents = [...students.values()].map(entry => {
+      entry.cumulativeScore = Number(entry.cumulativeScore.toFixed(2));
+      entry.averageScore = entry.testsTaken
+        ? Number((entry.cumulativeScore / entry.testsTaken).toFixed(2))
+        : 0;
+      const tier = getStudentRank(entry.testsTaken);
+      return { ...entry, rankLevel: tier.name, rankKey: tier.key, rankIcon: tier.icon, nextRank: tier.nextRank, testsToNextRank: tier.testsToNextRank };
+    });
 
-    return res.json({
-      leaderboard,
-      topScorers: leaderboard,
-      total: bestByStudent.size
-    });
+    allStudents.sort((a, b) =>
+      b.testsTaken - a.testsTaken ||
+      b.cumulativeScore - a.cumulativeScore ||
+      b.averageScore - a.averageScore ||
+      a.fullname.localeCompare(b.fullname)
+    );
+
+    const leaderboard = allStudents.slice(0, limit).map((entry, index) => ({ rank: index + 1, ...entry }));
+    return res.json({ leaderboard, topScorers: leaderboard, total: allStudents.length, rankingTiers: getRankingTiers() });
   } catch (e) {
-    console.error("Fetch mock exam leaderboard error:", e);
-    return res.status(500).json({
-      error: "Unable to load leaderboard"
-    });
+    console.error("Fetch cumulative mock exam leaderboard error:", e);
+    return res.status(500).json({ error: "Unable to load leaderboard" });
   }
 });
 
+function getRankingTiers() {
+  return [
+    { key: "starter", name: "Starter", minTests: 1, maxTests: 30, icon: "🌱" },
+    { key: "rising-star-1", name: "Rising Star 1", minTests: 31, maxTests: 49, icon: "⭐" },
+    { key: "rising-star-2", name: "Rising Star 2", minTests: 50, maxTests: 99, icon: "🌟" },
+    { key: "rising-star-3", name: "Rising Star 3", minTests: 100, maxTests: 149, icon: "🚀" },
+    { key: "diamond", name: "Diamond", minTests: 150, maxTests: 299, icon: "💎" },
+    { key: "emerald", name: "Emerald", minTests: 300, maxTests: 399, icon: "🟢" },
+    { key: "master", name: "Master", minTests: 400, maxTests: 499, icon: "🏅" },
+    { key: "doctor", name: "Doctor", minTests: 500, maxTests: 999, icon: "🎓" },
+    { key: "professor", name: "Professor", minTests: 1000, maxTests: null, icon: "👑" }
+  ];
+}
+
+function getStudentRank(testsTaken) {
+  const tiers = getRankingTiers();
+  let current = { key: "newcomer", name: "Newcomer", icon: "✨", nextRank: "Starter", testsToNextRank: Math.max(0, 1 - testsTaken) };
+  for (let index = 0; index < tiers.length; index++) {
+    const tier = tiers[index];
+    if (testsTaken >= tier.minTests && (tier.maxTests === null || testsTaken <= tier.maxTests)) {
+      const next = tiers[index + 1];
+      current = {
+        ...tier,
+        nextRank: next ? next.name : null,
+        testsToNextRank: next ? Math.max(0, next.minTests - testsTaken) : 0
+      };
+      break;
+    }
+  }
+  return current;
+}
 
 /**
  * Get a single ExamSet by ID
