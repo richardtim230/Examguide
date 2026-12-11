@@ -652,10 +652,10 @@ router.post("/reading/complete", authenticate, async (req, res) => {
             generatedTasks.push({
                 _id: "refer_friend",
                 title: "Invite your first friend",
-                description: "Refer a friend and earn bonus points.",
+                description: "Refer a student. Your reward is pending until they verify their email, verify a bank account, and successfully deposit at least ₦500.",
                 activityType: "referral",
                 status: "active",
-                points: 50,
+                points: user.role === "ambassador" ? 30 : 15,
                 priority: 3,
                 createdAt: new Date(),
                 meta: { referralCode: user.referralCode, key: "refer_friend" }

@@ -61,6 +61,8 @@ const walletSchema = new mongoose.Schema({
     bankName: String,
     accountNumber: String,
     accountName: String,
+    verified: { type: Boolean, default: false },
+    verifiedAt: Date,
     updatedAt: Date
   },
   // Paystack customer and permanently assigned student DVA.
@@ -122,7 +124,7 @@ const withdrawalSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 const Wallet = mongoose.models.Wallet || mongoose.model("Wallet", walletSchema);
-const WalletTransaction = mongoose.models.WalletTransaction || mongoose.model("WalletTransaction", transactionSchema);
+export const WalletTransaction = mongoose.models.WalletTransaction || mongoose.model("WalletTransaction", transactionSchema);
 const WalletWithdrawal = mongoose.models.WalletWithdrawal || mongoose.model("WalletWithdrawal", withdrawalSchema);
 
 const naira = value => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
@@ -187,6 +189,87 @@ async function getWallet(userId, session = null) {
   );
   if (session) query = query.session(session);
   return query;
+}
+
+
+// Release a referral reward only after every qualification condition is verified
+// against server-side records. A stable reward key prevents duplicate credits.
+export async function processPendingReferralReward(referredStudentId) {
+  const student = await User.findById(referredStudentId).select("_id role referredBy emailVerified meta").lean();
+  if (!student?.referredBy || student.emailVerified !== true) return { released: false, reason: "email_not_verified" };
+
+  const wallet = await Wallet.findOne({ user: student._id }).lean();
+  const payout = wallet?.payoutAccount;
+  if (!payout?.accountNumber || !payout?.accountName || payout.verified !== true) {
+    return { released: false, reason: "verified_bank_account_required" };
+  }
+
+  const qualifyingDeposit = await WalletTransaction.findOne({
+    user: student._id,
+    type: "funding",
+    direction: "credit",
+    status: "successful",
+    amount: { $gte: 500 }
+  }).select("_id amount reference").lean();
+  if (!qualifyingDeposit) return { released: false, reason: "minimum_deposit_required" };
+
+  const referrer = await User.findById(student.referredBy).select("_id role status approved active");
+  if (!referrer) return { released: false, reason: "referrer_not_found" };
+  if (!["student", "ambassador"].includes(referrer.role)) return { released: false, reason: "unsupported_referrer_role" };
+  if (referrer.role === "ambassador" &&
+      !(referrer.status === "approved" && referrer.approved === true && referrer.active === true)) {
+    return { released: false, reason: "ambassador_not_approved" };
+  }
+
+  const isAmbassador = referrer.role === "ambassador";
+  const points = isAmbassador ? 30 : 15;
+  const key = `referral:${String(student._id)}`;
+  const credit = isAmbassador
+    ? { $inc: { points, "meta.ambassador.rewardPoints": points, "meta.ambassador.nonWithdrawableReferralPoints": points } }
+    : { $inc: { creditPoints: points } };
+  const creditedEntry = {
+    key,
+    type: "referral",
+    title: isAmbassador ? "Verified student referral task points" : "Verified student referral credit points",
+    points,
+    date: new Date(),
+    by: String(student._id),
+    referenceId: String(qualifyingDeposit._id),
+    status: "credited"
+  };
+
+  // First transition the existing pending entry. The status predicate makes
+  // concurrent verification/payment callbacks idempotent.
+  let updated = await User.findOneAndUpdate(
+    { _id: referrer._id, rewardHistory: { $elemMatch: { key, status: "pending" } } },
+    { ...credit, $set: {
+      "rewardHistory.$.status": "credited",
+      "rewardHistory.$.date": new Date(),
+      "rewardHistory.$.referenceId": String(qualifyingDeposit._id)
+    } },
+    { new: true }
+  );
+  // Compatibility path for referral records created before pending history was
+  // introduced. It still permits only one credit for this referred student.
+  if (!updated) {
+    updated = await User.findOneAndUpdate(
+      { _id: referrer._id, "rewardHistory.key": { $ne: key } },
+      { ...credit, $push: { rewardHistory: creditedEntry } },
+      { new: true }
+    );
+  }
+  if (!updated) return { released: false, alreadyCredited: true };
+
+  await User.updateOne(
+    { _id: student._id },
+    { $set: {
+      "meta.referralReward.status": "credited",
+      "meta.referralReward.points": points,
+      "meta.referralReward.creditedAt": new Date(),
+      "meta.referralReward.depositTransaction": String(qualifyingDeposit._id)
+    } }
+  );
+  return { released: true, points, rewardType: isAmbassador ? "task_points" : "credit_points" };
 }
 
 async function paystackRequest(endpoint, options = {}) {
@@ -288,6 +371,7 @@ async function completeFunding(reference) {
       await currentTx.save({ session });
       result = { alreadyProcessed: false, transaction: currentTx };
     });
+    await processPendingReferralReward(tx.user).catch(err => console.error("[ReferralReward] release after funding failed:", err));
     return result;
   } finally {
     await session.endSession();
@@ -317,7 +401,10 @@ async function migrateLegacyTaskPointsToCash(userId, taskPoints) {
 
       if (!existing) {
         const points = Math.max(0, Number(taskPoints) || 0);
-        const amount = naira(points * TASK_POINT_VALUE_NAIRA);
+        const taskUser = await User.findById(userId).select("meta").session(session).lean();
+        const protectedReferralPoints = Math.max(0, Number(taskUser?.meta?.ambassador?.nonWithdrawableReferralPoints || 0));
+        const convertiblePoints = Math.max(0, points - protectedReferralPoints);
+        const amount = naira(convertiblePoints * TASK_POINT_VALUE_NAIRA);
 
         if (amount > 0) {
           wallet.earnedCashBalance = naira(wallet.earnedCashBalance + amount);
@@ -336,7 +423,8 @@ async function migrateLegacyTaskPointsToCash(userId, taskPoints) {
             completedAt: new Date(),
             metadata: {
               source: "legacy_task_points_migration",
-              taskPoints: points,
+              taskPoints: convertiblePoints,
+              protectedReferralPoints,
               pointValueNaira: TASK_POINT_VALUE_NAIRA
             }
           }], { session });
@@ -486,6 +574,7 @@ router.post("/fund/verify", authMiddleware, async (req, res) => {
     const tx = await WalletTransaction.findOne({ reference, user: getUserId(req), type: "funding" });
     if (!tx) return res.status(404).json({ message: "Funding transaction not found." });
     const result = await completeFunding(reference);
+    await processPendingReferralReward(getUserId(req)).catch(err => console.error("[ReferralReward] release after funding failed:", err));
     const wallet = await getWallet(getUserId(req));
     res.json({
       success: true,
@@ -606,6 +695,7 @@ router.post("/webhook", async (req, res) => {
       await session.endSession();
     }
     if (duplicate) return res.status(200).json({ received: true, duplicate: true });
+    await processPendingReferralReward(wallet.user).catch(err => console.error("[ReferralReward] release after DVA funding failed:", err));
     console.info("[Wallet][DVA] Student wallet credited", { walletId: String(wallet._id), userId: String(wallet.user), reference, amount, receiverAccountLast4: receiverNumber.slice(-4) });
     return res.status(200).json({ received: true, handled: "student_wallet_dva" });
   } catch (error) {
@@ -814,16 +904,24 @@ router.put("/account", authMiddleware, async (req, res) => {
       return res.status(400).json({ message: "Bank name, bank code, account number and account name are required." });
     }
     if (!/^\d{10}$/.test(accountNumber.trim())) return res.status(400).json({ message: "Enter a valid 10-digit Nigerian account number." });
+    const resolved = await paystackRequest(`/bank/resolve?account_number=${encodeURIComponent(accountNumber.trim())}&bank_code=${encodeURIComponent(bankCode.trim())}`);
+    const verifiedName = String(resolved.account_name || "").trim();
+    if (!verifiedName || verifiedName.toLowerCase() !== accountName.trim().toLowerCase()) {
+      return res.status(400).json({ message: "The account name could not be verified. Please confirm the bank and account number." });
+    }
     const wallet = await getWallet(getUserId(req));
     wallet.payoutAccount = {
       bankCode: bankCode.trim(),
       bankName: bankName.trim(),
       accountNumber: accountNumber.trim(),
-      accountName: accountName.trim(),
+      accountName: verifiedName,
+      verified: true,
+      verifiedAt: new Date(),
       updatedAt: new Date()
     };
     await wallet.save();
-    res.json({ success: true, message: "Payout account saved.", account: wallet.payoutAccount });
+    await processPendingReferralReward(getUserId(req)).catch(err => console.error("[ReferralReward] release after bank verification failed:", err));
+    res.json({ success: true, message: "Payout account saved and verified.", account: wallet.payoutAccount });
   } catch (error) {
     res.status(500).json({ message: "Unable to save payout account." });
   }

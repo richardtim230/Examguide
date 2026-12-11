@@ -13,6 +13,7 @@ import { descriptorFromBuffer, loadFaceModels } from "../lib/face-verify-setup.j
 import { euclideanDistance, averageDescriptors, encryptDescriptor, decryptDescriptor } from "../lib/face-verify-helpers.js";
 import { uploadMultiple } from "../middleware/multer.js";
 import authMiddleware from "../middleware/auth.js";
+import { processPendingReferralReward } from "./wallet.js";
 import { authenticate, authorizeRole } from "../middleware/authenticate.js";
 
 const router = express.Router();
@@ -27,55 +28,44 @@ function looksLikeObjectId(v) {
   return typeof v === "string" && /^[0-9a-fA-F]{24}$/.test(v);
 }
 
-// Resolve referral codes for either ordinary students or approved ambassadors.
-async function findReferralOwner(ref) {
+// Resolve only active, approved ambassadors. Ordinary users must never be
+// counted as ambassador referrals.
+async function findApprovedAmbassador(ref) {
   if (typeof ref !== "string" || !ref.trim()) return null;
-  const owner = await User.findOne({ referralCode: ref.trim().toUpperCase() })
-    .select("_id role status approved active")
-    .exec();
-  if (!owner || owner.active === false || String(owner._id) === "") return null;
-  if (owner.role === "ambassador" && (owner.status !== "approved" || owner.approved !== true)) return null;
-  if (owner.role !== "student" && owner.role !== "ambassador") return null;
-  return owner;
+
+  return User.findOne({
+    referralCode: ref.trim().toUpperCase(),
+    role: "ambassador",
+    status: "approved",
+    approved: true,
+    active: true
+  }).select("_id referralCode").exec();
 }
 
-// Keep both sides of the referral relationship consistent and award exactly
-// one referral reward for each newly-created student account.
-async function recordReferralReward(referrer, studentId) {
-  if (!referrer?._id || !studentId || String(referrer._id) === String(studentId)) return false;
-
-  const rewardKey = `referral:${String(studentId)}`;
-  const rewardExists = await User.exists({ _id: referrer._id, "rewardHistory.key": rewardKey });
-  if (rewardExists) return false;
-
-  const student = await User.findById(studentId).select("role").lean();
-  if (!student || student.role !== "student") return false;
-
-  const reward = referrer.role === "ambassador" ? 50 : 15;
-  const update = referrer.role === "ambassador"
-    ? {
-        $inc: { points: reward, totalReferrals: 1, "meta.ambassador.rewardPoints": reward },
-        $addToSet: { referrals: studentId },
-        $push: { rewardHistory: { key: rewardKey, type: "referral", title: "Student referral bonus", points: reward, date: new Date(), by: "system", referenceId: String(studentId) } }
-      }
-    : {
-        $inc: { creditPoints: reward, totalReferrals: 1 },
-        $addToSet: { referrals: studentId },
-        $push: { rewardHistory: { key: rewardKey, type: "referral", title: "Student referral bonus", points: reward, date: new Date(), by: "system", referenceId: String(studentId) } }
-      };
+// Keep both sides of the referral relationship consistent:
+// student.referredBy -> ambassador._id, and ambassador.referrals contains student._id.
+async function recordAmbassadorReferral(ambassadorId, studentId) {
+  if (!ambassadorId || !studentId || String(ambassadorId) === String(studentId)) {
+    return false;
+  }
 
   const updated = await User.findOneAndUpdate(
-    { _id: referrer._id, "rewardHistory.key": { $ne: rewardKey } },
-    update,
-    { new: true, runValidators: true }
+    {
+      _id: ambassadorId,
+      role: "ambassador",
+      status: "approved",
+      approved: true,
+      active: true,
+      referrals: { $ne: studentId }
+    },
+    {
+      $addToSet: { referrals: studentId },
+      $inc: { totalReferrals: 1 }
+    },
+    { new: true }
   ).exec();
-  if (!updated) return false;
 
-  await User.updateOne(
-    { _id: studentId, role: "student", referredBy: { $in: [null, referrer._id] } },
-    { $set: { referredBy: referrer._id } }
-  ).exec();
-  return true;
+  return Boolean(updated);
 }
 
 router.post("/register", uploadMultiple, async (req, res) => {
@@ -211,9 +201,10 @@ if (!profilePicUrl && faceImageUrl) {
     const hashed = await bcrypt.hash(password, 12);
     const encryptedTemplate = encryptDescriptor(JSON.stringify(capturedTemplate));
 
-    // Resolve the supplied code against an existing student or approved ambassador.
-    const referralOwner =
-      (role || "student") === "student" ? await findReferralOwner(ref) : null;
+    // Attribute this new student only when the supplied code belongs to an
+    // approved ambassador. The referral code is never trusted as a user ID.
+    const referralAmbassador =
+      (role || "student") === "student" ? await findApprovedAmbassador(ref) : null;
 
     const userPayload = {
       username,
@@ -236,18 +227,32 @@ if (!profilePicUrl && faceImageUrl) {
       emailVerificationToken: crypto.randomBytes(32).toString("hex"),
       userType: userType || "student",
       institution: institutionDoc ? institutionDoc._id : undefined,
-      referredBy: referralOwner ? referralOwner._id : undefined
+      referredBy: referralAmbassador ? referralAmbassador._id : undefined
     };
 
     const user = new User(userPayload);
     await user.save();
 
-    if (referralOwner) {
+    if (referralAmbassador) {
       try {
-        await recordReferralReward(referralOwner, user._id);
+        await recordAmbassadorReferral(referralAmbassador._id, user._id);
+        const referralKey = `referral:${String(user._id)}`;
+        await User.updateOne(
+          { _id: referralAmbassador._id, "rewardHistory.key": { $ne: referralKey } },
+          { $push: { rewardHistory: {
+            key: referralKey, type: "referral", title: "Student referral reward (pending)",
+            points: 30, date: new Date(), by: String(user._id),
+            referenceId: String(user._id), status: "pending"
+          } } }
+        );
+        await User.updateOne({ _id: user._id }, { $set: { "meta.referralReward": {
+          status: "pending", referrer: String(referralAmbassador._id), points: 30,
+          rewardType: "task_points", createdAt: new Date()
+        } } });
       } catch (referralError) {
-        // Registration must succeed even if referral reward processing needs retry.
-        console.error("Referral reward processing error:", referralError);
+        // Do not turn a successful student registration into a failed response.
+        // The student's referredBy field is saved and can be reconciled later.
+        console.error("Ambassador referral sync error:", referralError);
       }
     }
 
@@ -379,15 +384,31 @@ router.post("/google", async (req, res) => {
 
       await user.save();
 
-      // Apply the same referral reward rules to newly-created Google accounts.
-      const referralOwner = await findReferralOwner(ref);
-      if (referralOwner && String(referralOwner._id) !== String(user._id)) {
-        user.referredBy = referralOwner._id;
+      // Preserve referral attribution only for a newly created student and
+      // only when the code belongs to an approved ambassador.
+      const referralAmbassador = await findApprovedAmbassador(ref);
+      if (referralAmbassador && String(referralAmbassador._id) !== String(user._id)) {
+        user.referredBy = referralAmbassador._id;
         await user.save();
         try {
-          await recordReferralReward(referralOwner, user._id);
+          await recordAmbassadorReferral(referralAmbassador._id, user._id);
+          const referralKey = `referral:${String(user._id)}`;
+          await User.updateOne(
+            { _id: referralAmbassador._id, "rewardHistory.key": { $ne: referralKey } },
+            { $push: { rewardHistory: {
+              key: referralKey, type: "referral", title: "Student referral reward (pending)",
+              points: 30, date: new Date(), by: String(user._id),
+              referenceId: String(user._id), status: "pending"
+            } } }
+          );
+          await User.updateOne({ _id: user._id }, { $set: { "meta.referralReward": {
+            status: "pending", referrer: String(referralAmbassador._id), points: 30,
+            rewardType: "task_points", createdAt: new Date()
+          } } });
+          await processPendingReferralReward(user._id).catch(err => console.error("[Auth] referral release check failed:", err));
         } catch (referralError) {
-          console.error("Google referral reward processing error:", referralError);
+          // Preserve Google sign-in even if the ambassador-side counter sync fails.
+          console.error("Google ambassador referral sync error:", referralError);
         }
       }
     }

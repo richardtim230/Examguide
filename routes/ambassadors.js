@@ -65,7 +65,7 @@ router.get("/dashboard",authMiddleware,async(req,res)=>{
       User.find(referralFilter).select("fullname username createdAt status active").sort({createdAt:-1}).limit(8).lean()
     ]);
     const ambassador=safeAmbassador(user);
-    return res.json({success:true,user:{_id:user._id,fullname:user.fullname,username:user.username,email:user.email,role:user.role,status:user.status,approved:user.approved,referralCode:user.referralCode,ambassador},stats:{totalReferrals,activeReferrals,rewardPoints:Number(ambassador.rewardPoints||0)},recentReferrals});
+    return res.json({success:true,user:{_id:user._id,fullname:user.fullname,username:user.username,email:user.email,role:user.role,status:user.status,approved:user.approved,referralCode:user.referralCode,ambassador},stats:{totalReferrals,activeReferrals,rewardPoints:Number(ambassador.rewardPoints||0),pendingReferralRewards:(user.rewardHistory||[]).filter(item=>item.type==="referral"&&item.status==="pending").length,creditedReferralRewards:(user.rewardHistory||[]).filter(item=>item.type==="referral"&&item.status==="credited").length},recentReferrals});
   }catch(error){console.error("Ambassador dashboard error:",error);return res.status(500).json({message:"Unable to load ambassador dashboard."});}
 });
 

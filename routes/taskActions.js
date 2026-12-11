@@ -165,34 +165,33 @@ router.patch("/complete", authenticate, async (req, res) => {
             }
 
             case "referral": {
-                if ((user.totalReferrals || 0) < 1) {
-                    return res.status(400).json({
-                        error: "Invite at least one friend first.",
-                        referralCode: user.referralCode,
-                        referrals: user.totalReferrals || 0
-                    });
-                }
+                const referralKeyPrefix = "referral:";
+                const referralRewards = (user.rewardHistory || []).filter(item =>
+                    item.type === "referral" && String(item.key || "").startsWith(referralKeyPrefix)
+                );
+                const credited = referralRewards.filter(item => item.status === "credited");
+                const pending = referralRewards.filter(item => item.status === "pending");
 
-                if (hasReward(user, "refer_friend")) {
+                if (credited.length) {
                     return res.json({
                         success: true,
-                        message: "Referral reward already claimed.",
-                        totalPoints: user.points
+                        message: "Your referral reward has already been released.",
+                        pointsAwarded: 0,
+                        rewardStatus: "credited",
+                        totalPoints: user.points,
+                        creditPoints: user.creditPoints
                     });
                 }
 
-                const updatedUser = await awardTaskPoints(user, 50, {
-                    key: "refer_friend",
-                    type: "bonus",
-                    title: "First successful referral",
-                    by: String(user._id)
-                });
-
-                return res.json({
+                return res.status(202).json({
                     success: true,
-                    message: "Referral completed.",
-                    pointsAwarded: 50,
-                    totalPoints: updatedUser.points
+                    message: pending.length
+                        ? "Your referral reward is pending. It will be released after the referred student verifies their email, verifies a bank account, and successfully deposits at least ₦500."
+                        : "No qualifying referral is available yet. Your referral reward will remain pending until all verification and deposit conditions are met.",
+                    pointsAwarded: 0,
+                    rewardStatus: pending.length ? "pending" : "not_qualified",
+                    totalPoints: user.points,
+                    creditPoints: user.creditPoints
                 });
             }
 
