@@ -20,7 +20,7 @@ import cloudinary from 'cloudinary';
 import streamifier from 'streamifier';
 import nodemailer from 'nodemailer';
 import crypto from 'crypto';  
-import { sendBrevoEmail } from "./services/brevoEmailService.js";
+import { sendEmail } from "./services/emailService.js";
 import liveclassRoutes, { setupLiveClassSocket } from './routes/liveclass.js';
 import { Server } from 'socket.io';
 import http from "http";
@@ -1308,12 +1308,12 @@ app.get('/api/proxy', async (req, res) => {
       }
     }
 
-    // Send verification email through Brevo if email provided
+    // Send verification email through Resend if email provided
     let verificationEmailSent = false;
     if (email) {
       const verifyUrl = `https://oau.examguard.com.ng/verify-email?token=${verificationToken}&id=${user._id}`;
       try {
-        await sendBrevoEmail({
+        await sendEmail({
           From: "richardochuko@examguard.com.ng",
           To: user.email,
           Subject: "Verify your Email - Welcome to OAU ExamGuard",
@@ -1330,9 +1330,9 @@ app.get('/api/proxy', async (req, res) => {
           `
         });
         verificationEmailSent = true;
-        console.log("[Brevo] Verification email accepted for " + user.email);
+        console.log("[Resend] Verification email accepted for " + user.email);
       } catch (err) {
-        console.error("Error sending verification email via Brevo:", err);
+        console.error("Error sending verification email via Resend:", err);
       }
     }
 
@@ -1770,7 +1770,7 @@ app.post("/api/auth/send-reset-code", async (req, res) => {
 `;
 
     try {
-      await sendBrevoEmail({
+      await sendEmail({
         From: "richardochuko@examguard.com.ng",
         To: user.email,
         Subject: "Your Password Reset Code - OAU ExamGuard",
@@ -2617,7 +2617,7 @@ app.post("/api/auth/reset-with-email", async (req, res) => {
 
     try {
       console.log(`Attempting to send reset confirmation email to: ${user.email}`);
-      await sendBrevoEmail({
+      await sendEmail({
         From: "richardochuko@examguard.com.ng",
         To: user.email,
         Subject: "Password Reset Confirmation - OAU ExamGuard",
@@ -2672,8 +2672,8 @@ app.post("/api/auth/resend-verification", async (req, res) => {
     // Construct verify URL
     const verifyUrl = `${process.env.FROTEND_ORIGIN}/verify-email?token=${user.emailVerificationToken}&id=${user._id}`;
 
-    // Send a rich HTML email through Brevo
-    await sendBrevoEmail({
+    // Send a rich HTML email through Resend
+    await sendEmail({
       From: "richardochuko@examguard.com.ng",
       To: user.email,
       Subject: "Verify your email - OAU ExamGuard",
@@ -3557,7 +3557,7 @@ const emailContent = `
 
     try {
       console.log(`Attempting to send reset email to: ${user.email}`);
-      const emailResponse = await sendBrevoEmail({
+      const emailResponse = await sendEmail({
         From: "richardochuko@examguard.com.ng",
         To: user.email,
         Subject: "Password Reset Confirmation - OAU ExamGuard",
