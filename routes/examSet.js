@@ -370,8 +370,11 @@ router.get("/leaderboard", async (req, res) => {
     const requestedLimit = Number.parseInt(req.query.limit, 10);
     const limit = Math.min(Math.max(requestedLimit || 10, 1), 50);
 
+    // This route creates mock examinations. examType describes the format
+    // (cbt, theory, or hybrid), not whether the set is a mock examination.
+    // Include every supported format instead of searching for "mock".
     const eligibleExamSets = await ExamSet.find({
-      examType: { $in: ["cbt", "mock", "CBT", "MOCK", "Cbt", "Mock"] }
+      examType: { $in: ["cbt", "theory", "hybrid"] }
     }).select("_id subject title examType").lean();
 
     if (!eligibleExamSets.length) {
@@ -383,14 +386,13 @@ router.get("/leaderboard", async (req, res) => {
 
     const reports = await ExamReport.find({
       examSetId: { $in: examSetIds },
-      status: "submitted",
+      status: { $in: ["submitted", "graded"] },
       percentage: { $type: "number" },
-      userId: { $ne: null },
-      attemptId: { $exists: true, $ne: "" }
+      userId: { $exists: true, $ne: null }
     })
       .sort({ createdAt: -1 })
       .populate("userId", "fullname username profilePic")
-      .select("userId examSetId attemptId score percentage correctAnswers totalQuestions timeSpent createdAt")
+      .select("_id userId examSetId attemptId score percentage correctAnswers totalQuestions timeSpent createdAt")
       .lean();
 
     const students = new Map();
@@ -400,7 +402,12 @@ router.get("/leaderboard", async (req, res) => {
       const student = report.userId;
       if (!student?._id) continue;
       const studentId = String(student._id);
-      const attemptKey = `${studentId}:${String(report.attemptId)}`;
+      // attemptId is optional in the schema. Use it when present, scoped to
+      // the exam set; otherwise use the report document ID so valid legacy
+      // submissions are still counted and separate attempts are not dropped.
+      const attemptKey = report.attemptId
+        ? `${studentId}:${String(report.examSetId)}:${String(report.attemptId)}`
+        : `${studentId}:report:${String(report._id)}`;
       if (seenAttempts.has(attemptKey)) continue;
       seenAttempts.add(attemptKey);
 
