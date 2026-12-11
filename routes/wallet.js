@@ -32,7 +32,7 @@ import mongoose from "mongoose";
 import crypto from "crypto";
 import User from "../models/User.js";
 import authMiddleware from "../middleware/auth.js";
-import { sendUserTransactionEmail } from "../services/emailService.js";
+import { sendUserTransactionEmail } from "../services/brevoEmailService.js";
 
 const router = express.Router();
 
@@ -374,7 +374,7 @@ async function completeFunding(reference) {
     });
     await processPendingReferralReward(tx.user).catch(err => console.error("[ReferralReward] release after funding failed:", err));
     if (!result.alreadyProcessed) {
-      await sendUserTransactionEmail(tx.user, "wallet_funded", { amount: requestedNaira, reference, description: "Paystack wallet funding", direction: "credit", status: "successful", balanceType: "personal_wallet", date: new Date() });
+      await sendUserTransactionEmail(tx.user, "wallet_funded", { amount: requestedNaira, reference, description: "Paystack wallet funding" });
     }
     return result;
   } finally {
@@ -393,7 +393,6 @@ async function migrateLegacyTaskPointsToCash(userId, taskPoints) {
   const session = await mongoose.startSession();
   try {
     let result;
-    let migrationEmail = null;
     await session.withTransaction(async () => {
       const wallet = await getWallet(userId, session);
       if (wallet.legacyTaskPointsMigratedAt) {
@@ -433,7 +432,6 @@ async function migrateLegacyTaskPointsToCash(userId, taskPoints) {
               pointValueNaira: TASK_POINT_VALUE_NAIRA
             }
           }], { session });
-          migrationEmail = { amount, reference, description: "Conversion of existing approved task points" };
         }
       }
 
@@ -441,9 +439,6 @@ async function migrateLegacyTaskPointsToCash(userId, taskPoints) {
       await wallet.save({ session });
       result = wallet;
     });
-    if (migrationEmail) {
-      await sendUserTransactionEmail(userId, "earned_cash_credited", { ...migrationEmail, direction: "credit", status: "successful", balanceType: "earned_cash", date: new Date() });
-    }
     return result;
   } finally {
     await session.endSession();
@@ -705,7 +700,7 @@ router.post("/webhook", async (req, res) => {
     }
     if (duplicate) return res.status(200).json({ received: true, duplicate: true });
     await processPendingReferralReward(wallet.user).catch(err => console.error("[ReferralReward] release after DVA funding failed:", err));
-    await sendUserTransactionEmail(wallet.user, "wallet_funded", { amount, reference, description: "Paystack dedicated virtual account bank transfer", direction: "credit", status: "successful", balanceType: "personal_wallet", date: new Date(verified.paid_at || Date.now()) });
+    await sendUserTransactionEmail(wallet.user, "wallet_funded", { amount, reference, description: "Paystack dedicated virtual account bank transfer" });
     console.info("[Wallet][DVA] Student wallet credited", { walletId: String(wallet._id), userId: String(wallet.user), reference, amount, receiverAccountLast4: receiverNumber.slice(-4) });
     return res.status(200).json({ received: true, handled: "student_wallet_dva" });
   } catch (error) {
@@ -772,7 +767,7 @@ router.post("/points/purchase", authMiddleware, async (req, res) => {
 
       response = { points, creditPoints: user.creditPoints, personalWalletBalance: wallet.balance, reference };
     });
-    await sendUserTransactionEmail(userId, "points_purchased", { amount, points: response.points, reference: response.reference, description: "Personal wallet credit-points purchase", direction: "debit", status: "successful", balanceType: "personal_wallet", date: new Date() });
+    await sendUserTransactionEmail(userId, "points_purchased", { amount, points: response.points, reference: response.reference, description: "Personal wallet credit-points purchase" });
     res.json({ success: true, message: "Credit points purchased successfully.", ...response });
   } catch (error) {
     console.error("[Wallet] points purchase error:", error);
@@ -987,7 +982,7 @@ router.post("/withdraw", authMiddleware, async (req, res) => {
         metadata: { withdrawalId: String(withdrawal._id) }
       }], { session });
     });
-    await sendUserTransactionEmail(userId, "withdrawal_requested", { amount, reference: withdrawal.reference, description: "Earned cash withdrawal request", direction: "debit", status: "pending", balanceType: "earned_cash", date: new Date() });
+    await sendUserTransactionEmail(userId, "withdrawal_requested", { amount, reference: withdrawal.reference, description: "Earned cash withdrawal request" });
     res.status(201).json({ success: true, message: "Withdrawal request submitted for review.", withdrawal });
   } catch (error) {
     res.status(error.status || 500).json({ message: error.message || "Unable to submit withdrawal request." });
@@ -1056,7 +1051,7 @@ export async function creditEarnedCash(userId, amountInput, description = "Platf
       updatedWallet = wallet;
     });
     if (newlyCredited) {
-      await sendUserTransactionEmail(userId, "earned_cash_credited", { amount, reference: earningReference, description, direction: "credit", status: "successful", balanceType: "earned_cash", date: new Date() });
+      await sendUserTransactionEmail(userId, "earned_cash_credited", { amount, reference: earningReference, description });
     }
     return updatedWallet;
   } finally {
@@ -1160,7 +1155,7 @@ router.post("/admin/withdrawals/:id/process", authMiddleware, async (req, res) =
     } finally {
       await session.endSession();
     }
-    await sendUserTransactionEmail(updated.user, status === "paid" ? "withdrawal_paid" : "withdrawal_rejected", { amount: updated.amount, reference: updated.reference, description: updated.adminNote || `Withdrawal ${status}`, direction: status === "paid" ? "debit" : "credit", status: status === "paid" ? "successful" : "successful", balanceType: "earned_cash", date: updated.processedAt || new Date() });
+    await sendUserTransactionEmail(updated.user, status === "paid" ? "withdrawal_paid" : "withdrawal_rejected", { amount: updated.amount, reference: updated.reference, description: updated.adminNote || `Withdrawal ${status}` });
     res.json({ success: true, message: `Withdrawal marked ${status}.`, withdrawal: updated });
   } catch (error) {
     res.status(error.status || 500).json({ message: error.message || "Unable to process withdrawal." });
