@@ -33,6 +33,7 @@ import crypto from "crypto";
 import User from "../models/User.js";
 import authMiddleware from "../middleware/auth.js";
 import { sendUserTransactionEmail } from "../services/emailService.js";
+import { sendNotificationToUser } from "../services/notificationService.js";
 
 const router = express.Router();
 
@@ -133,6 +134,16 @@ const makeReference = prefix => `${prefix}-${Date.now()}-${crypto.randomBytes(6)
 
 function getUserId(req) {
   return req.user?.id || req.user?._id || req.user?.userId || req.user?.user?.id || req.user?.user?._id;
+}
+
+function notifyWalletUser(userId, title, message, type) {
+  if (!userId) return;
+  sendNotificationToUser(String(userId), {
+    title,
+    message,
+    type,
+    url: "https://oau.examguard.com.ng/personal-wallet.html"
+  }).catch(error => console.error("[WalletPush] Notification failed:", error.message));
 }
 
 function normalizePhone(value) {
@@ -375,6 +386,7 @@ async function completeFunding(reference) {
     await processPendingReferralReward(tx.user).catch(err => console.error("[ReferralReward] release after funding failed:", err));
     if (!result.alreadyProcessed) {
       await sendUserTransactionEmail(tx.user, "wallet_funded", { amount: requestedNaira, reference, description: "Paystack wallet funding", direction: "credit", status: "successful", balanceType: "personal_wallet", date: new Date() });
+      notifyWalletUser(tx.user, "Wallet funded successfully", `₦${requestedNaira.toLocaleString()} has been added to your personal wallet.`, "wallet_funded");
     }
     return result;
   } finally {
@@ -706,6 +718,7 @@ router.post("/webhook", async (req, res) => {
     if (duplicate) return res.status(200).json({ received: true, duplicate: true });
     await processPendingReferralReward(wallet.user).catch(err => console.error("[ReferralReward] release after DVA funding failed:", err));
     await sendUserTransactionEmail(wallet.user, "wallet_funded", { amount, reference, description: "Paystack dedicated virtual account bank transfer", direction: "credit", status: "successful", balanceType: "personal_wallet", date: new Date(verified.paid_at || Date.now()) });
+    notifyWalletUser(wallet.user, "Wallet funded successfully", `₦${amount.toLocaleString()} has been added to your personal wallet.`, "wallet_funded");
     console.info("[Wallet][DVA] Student wallet credited", { walletId: String(wallet._id), userId: String(wallet.user), reference, amount, receiverAccountLast4: receiverNumber.slice(-4) });
     return res.status(200).json({ received: true, handled: "student_wallet_dva" });
   } catch (error) {
@@ -773,6 +786,7 @@ router.post("/points/purchase", authMiddleware, async (req, res) => {
       response = { points, creditPoints: user.creditPoints, personalWalletBalance: wallet.balance, reference };
     });
     await sendUserTransactionEmail(userId, "points_purchased", { amount, points: response.points, reference: response.reference, description: "Personal wallet credit-points purchase", direction: "debit", status: "successful", balanceType: "personal_wallet", date: new Date() });
+    notifyWalletUser(userId, "Credit points purchased", `${response.points.toLocaleString()} credit points have been added to your account.`, "points_purchased");
     res.json({ success: true, message: "Credit points purchased successfully.", ...response });
   } catch (error) {
     console.error("[Wallet] points purchase error:", error);
@@ -988,6 +1002,7 @@ router.post("/withdraw", authMiddleware, async (req, res) => {
       }], { session });
     });
     await sendUserTransactionEmail(userId, "withdrawal_requested", { amount, reference: withdrawal.reference, description: "Earned cash withdrawal request", direction: "debit", status: "pending", balanceType: "earned_cash", date: new Date() });
+    notifyWalletUser(userId, "Withdrawal request received", `Your ₦${amount.toLocaleString()} withdrawal request has been submitted for review.`, "withdrawal_requested");
     res.status(201).json({ success: true, message: "Withdrawal request submitted for review.", withdrawal });
   } catch (error) {
     res.status(error.status || 500).json({ message: error.message || "Unable to submit withdrawal request." });
@@ -1057,6 +1072,7 @@ export async function creditEarnedCash(userId, amountInput, description = "Platf
     });
     if (newlyCredited) {
       await sendUserTransactionEmail(userId, "earned_cash_credited", { amount, reference: earningReference, description, direction: "credit", status: "successful", balanceType: "earned_cash", date: new Date() });
+      notifyWalletUser(userId, "Earnings credited", `₦${amount.toLocaleString()} has been added to your earned cash balance.`, "earned_cash_credited");
     }
     return updatedWallet;
   } finally {
@@ -1161,6 +1177,7 @@ router.post("/admin/withdrawals/:id/process", authMiddleware, async (req, res) =
       await session.endSession();
     }
     await sendUserTransactionEmail(updated.user, status === "paid" ? "withdrawal_paid" : "withdrawal_rejected", { amount: updated.amount, reference: updated.reference, description: updated.adminNote || `Withdrawal ${status}`, direction: status === "paid" ? "debit" : "credit", status: status === "paid" ? "successful" : "successful", balanceType: "earned_cash", date: updated.processedAt || new Date() });
+    notifyWalletUser(updated.user, status === "paid" ? "Withdrawal paid" : "Withdrawal update", status === "paid" ? `Your ₦${Number(updated.amount).toLocaleString()} withdrawal has been processed.` : `Your ₦${Number(updated.amount).toLocaleString()} withdrawal was not approved. Check your wallet for details.`, status === "paid" ? "withdrawal_paid" : "withdrawal_rejected");
     res.json({ success: true, message: `Withdrawal marked ${status}.`, withdrawal: updated });
   } catch (error) {
     res.status(error.status || 500).json({ message: error.message || "Unable to process withdrawal." });
