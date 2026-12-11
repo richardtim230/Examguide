@@ -27,44 +27,55 @@ function looksLikeObjectId(v) {
   return typeof v === "string" && /^[0-9a-fA-F]{24}$/.test(v);
 }
 
-// Resolve only active, approved ambassadors. Ordinary users must never be
-// counted as ambassador referrals.
-async function findApprovedAmbassador(ref) {
+// Resolve referral codes for either ordinary students or approved ambassadors.
+async function findReferralOwner(ref) {
   if (typeof ref !== "string" || !ref.trim()) return null;
-
-  return User.findOne({
-    referralCode: ref.trim().toUpperCase(),
-    role: "ambassador",
-    status: "approved",
-    approved: true,
-    active: true
-  }).select("_id referralCode").exec();
+  const owner = await User.findOne({ referralCode: ref.trim().toUpperCase() })
+    .select("_id role status approved active")
+    .exec();
+  if (!owner || owner.active === false || String(owner._id) === "") return null;
+  if (owner.role === "ambassador" && (owner.status !== "approved" || owner.approved !== true)) return null;
+  if (owner.role !== "student" && owner.role !== "ambassador") return null;
+  return owner;
 }
 
-// Keep both sides of the referral relationship consistent:
-// student.referredBy -> ambassador._id, and ambassador.referrals contains student._id.
-async function recordAmbassadorReferral(ambassadorId, studentId) {
-  if (!ambassadorId || !studentId || String(ambassadorId) === String(studentId)) {
-    return false;
-  }
+// Keep both sides of the referral relationship consistent and award exactly
+// one referral reward for each newly-created student account.
+async function recordReferralReward(referrer, studentId) {
+  if (!referrer?._id || !studentId || String(referrer._id) === String(studentId)) return false;
+
+  const rewardKey = `referral:${String(studentId)}`;
+  const rewardExists = await User.exists({ _id: referrer._id, "rewardHistory.key": rewardKey });
+  if (rewardExists) return false;
+
+  const student = await User.findById(studentId).select("role").lean();
+  if (!student || student.role !== "student") return false;
+
+  const reward = referrer.role === "ambassador" ? 50 : 15;
+  const update = referrer.role === "ambassador"
+    ? {
+        $inc: { points: reward, totalReferrals: 1, "meta.ambassador.rewardPoints": reward },
+        $addToSet: { referrals: studentId },
+        $push: { rewardHistory: { key: rewardKey, type: "referral", title: "Student referral bonus", points: reward, date: new Date(), by: "system", referenceId: String(studentId) } }
+      }
+    : {
+        $inc: { creditPoints: reward, totalReferrals: 1 },
+        $addToSet: { referrals: studentId },
+        $push: { rewardHistory: { key: rewardKey, type: "referral", title: "Student referral bonus", points: reward, date: new Date(), by: "system", referenceId: String(studentId) } }
+      };
 
   const updated = await User.findOneAndUpdate(
-    {
-      _id: ambassadorId,
-      role: "ambassador",
-      status: "approved",
-      approved: true,
-      active: true,
-      referrals: { $ne: studentId }
-    },
-    {
-      $addToSet: { referrals: studentId },
-      $inc: { totalReferrals: 1 }
-    },
-    { new: true }
+    { _id: referrer._id, "rewardHistory.key": { $ne: rewardKey } },
+    update,
+    { new: true, runValidators: true }
   ).exec();
+  if (!updated) return false;
 
-  return Boolean(updated);
+  await User.updateOne(
+    { _id: studentId, role: "student", referredBy: { $in: [null, referrer._id] } },
+    { $set: { referredBy: referrer._id } }
+  ).exec();
+  return true;
 }
 
 router.post("/register", uploadMultiple, async (req, res) => {
@@ -200,10 +211,9 @@ if (!profilePicUrl && faceImageUrl) {
     const hashed = await bcrypt.hash(password, 12);
     const encryptedTemplate = encryptDescriptor(JSON.stringify(capturedTemplate));
 
-    // Attribute this new student only when the supplied code belongs to an
-    // approved ambassador. The referral code is never trusted as a user ID.
-    const referralAmbassador =
-      (role || "student") === "student" ? await findApprovedAmbassador(ref) : null;
+    // Resolve the supplied code against an existing student or approved ambassador.
+    const referralOwner =
+      (role || "student") === "student" ? await findReferralOwner(ref) : null;
 
     const userPayload = {
       username,
@@ -226,19 +236,18 @@ if (!profilePicUrl && faceImageUrl) {
       emailVerificationToken: crypto.randomBytes(32).toString("hex"),
       userType: userType || "student",
       institution: institutionDoc ? institutionDoc._id : undefined,
-      referredBy: referralAmbassador ? referralAmbassador._id : undefined
+      referredBy: referralOwner ? referralOwner._id : undefined
     };
 
     const user = new User(userPayload);
     await user.save();
 
-    if (referralAmbassador) {
+    if (referralOwner) {
       try {
-        await recordAmbassadorReferral(referralAmbassador._id, user._id);
+        await recordReferralReward(referralOwner, user._id);
       } catch (referralError) {
-        // Do not turn a successful student registration into a failed response.
-        // The student's referredBy field is saved and can be reconciled later.
-        console.error("Ambassador referral sync error:", referralError);
+        // Registration must succeed even if referral reward processing needs retry.
+        console.error("Referral reward processing error:", referralError);
       }
     }
 
@@ -370,17 +379,15 @@ router.post("/google", async (req, res) => {
 
       await user.save();
 
-      // Preserve referral attribution only for a newly created student and
-      // only when the code belongs to an approved ambassador.
-      const referralAmbassador = await findApprovedAmbassador(ref);
-      if (referralAmbassador && String(referralAmbassador._id) !== String(user._id)) {
-        user.referredBy = referralAmbassador._id;
+      // Apply the same referral reward rules to newly-created Google accounts.
+      const referralOwner = await findReferralOwner(ref);
+      if (referralOwner && String(referralOwner._id) !== String(user._id)) {
+        user.referredBy = referralOwner._id;
         await user.save();
         try {
-          await recordAmbassadorReferral(referralAmbassador._id, user._id);
+          await recordReferralReward(referralOwner, user._id);
         } catch (referralError) {
-          // Preserve Google sign-in even if the ambassador-side counter sync fails.
-          console.error("Google ambassador referral sync error:", referralError);
+          console.error("Google referral reward processing error:", referralError);
         }
       }
     }
