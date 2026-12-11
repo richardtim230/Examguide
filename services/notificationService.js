@@ -1,163 +1,89 @@
-// ============ services/notificationService.js ============
+// OneSignal Web Push service (REST API v1).
+// Uses the REST API key only on the server; never expose it to the browser.
 
-import OneSignal from "onesignal-node";
+const API_URL = "https://onesignal.com/api/v1/notifications";
 
-// Validate environment variables
-function validateOneSignalConfig() {
+function getConfig() {
   const appId = process.env.ONESIGNAL_APP_ID;
-  const apiKey = process.env.ONESIGNAL_API_KEY;
-
-  if (!appId || !apiKey) {
-    console.warn("⚠ OneSignal environment variables missing. Notifications disabled.");
-    console.warn("Set ONESIGNAL_APP_ID and ONESIGNAL_API_KEY in .env");
-    return false;
-  }
-
-  // Validate app_id format (should be UUID)
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(appId)) {
-    console.warn("⚠ ONESIGNAL_APP_ID appears to be malformed (invalid UUID format)");
-    console.warn("Expected format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx");
-    return false;
-  }
-
-  return true;
+  const apiKey = process.env.ONESIGNAL_APP_AUTH_KEY || process.env.ONESIGNAL_API_KEY;
+  if (!appId || !apiKey) return null;
+  return { appId: appId.trim(), apiKey: apiKey.trim() };
 }
 
-// Initialize OneSignal Client only if config is valid
-let oneSignalClient = null;
-
-if (validateOneSignalConfig()) {
-  try {
-    oneSignalClient = new OneSignal.Client({
-      userAuthKey: process.env.ONESIGNAL_API_KEY.trim(),
-      app: {
-        appAuthKey: process.env.ONESIGNAL_API_KEY.trim(),
-        id: process.env.ONESIGNAL_APP_ID.trim()
-      }
-    });
-    console.log("✓ OneSignal client initialized successfully");
-  } catch (err) {
-    console.error("❌ Failed to initialize OneSignal client:", err.message);
-    oneSignalClient = null;
-  }
-}
-
-/**
- * Send Notification to All Users
- * @param {Object} notificationData - { title, message, image, icon, url, type, examCode }
- */
-export async function sendNotificationToAllUsers(notificationData) {
-  try {
-    // Skip if OneSignal is not initialized
-    if (!oneSignalClient) {
-      console.warn("⚠ OneSignal not initialized. Skipping notification.");
-      return null;
-    }
-
-    const notification = {
-      contents: { en: notificationData.message || "New update available" },
-      headings: { en: notificationData.title || "OAU ExamGuard" },
-      big_picture: notificationData.image || "https://oau.examguard.com.ng/logo.png",
-      large_icon: notificationData.icon || "https://oau.examguard.com.ng/logo.png",
-      data: {
-        url: notificationData.url || "",
-        type: notificationData.type || "exam",
-        examCode: notificationData.examCode || ""
-      },
-      included_segments: ["All"],
-      ios_badgeType: "Increase",
-      ios_badgeCount: 1,
-      android_channel_id: "exam_notifications",
-      priority: 10
-    };
-
-    const response = await oneSignalClient.createNotification(notification);
-    console.log("✓ OneSignal notification sent:", response.body.id);
-    return response.body;
-  } catch (err) {
-    console.error("❌ OneSignal notification failed:", err.message);
-    // Don't throw - allow app to continue
-    return null;
-  }
-}
-
-/**
- * Send Notification to Specific Segment
- * @param {String} segment - Segment name (e.g., "students", "tutors")
- * @param {Object} notificationData - { title, message, image, icon, url, type, examCode }
- */
-export async function sendNotificationToSegment(segment, notificationData) {
-  try {
-    if (!oneSignalClient) {
-      console.warn("⚠ OneSignal not initialized. Skipping notification.");
-      return null;
-    }
-
-    const notification = {
-      contents: { en: notificationData.message || "New update available" },
-      headings: { en: notificationData.title || "OAU ExamGuard" },
-      big_picture: notificationData.image || "https://oau.examguard.com.ng/logo.png",
-      large_icon: notificationData.icon || "https://oau.examguard.com.ng/logo.png",
-      data: {
-        url: notificationData.url || "",
-        type: notificationData.type || "exam",
-        examCode: notificationData.examCode || ""
-      },
-      included_segments: [segment],
-      ios_badgeType: "Increase",
-      ios_badgeCount: 1,
-      android_channel_id: "exam_notifications",
-      priority: 10
-    };
-
-    const response = await oneSignalClient.createNotification(notification);
-    console.log(`✓ Notification sent to segment '${segment}':`, response.body.id);
-    return response.body;
-  } catch (err) {
-    console.error(`❌ Notification to segment '${segment}' failed:`, err.message);
-    return null;
-  }
-}
-
-/**
- * Send Notification to Specific User
- * @param {String} userId - OneSignal External ID
- * @param {Object} notificationData - { title, message, image, icon, url, type, examCode }
- */
-export async function sendNotificationToUser(userId, notificationData) {
-  try {
-    if (!oneSignalClient) {
-      console.warn("⚠ OneSignal not initialized. Skipping notification.");
-      return null;
-    }
-
-    const notification = {
-      contents: { en: notificationData.message || "New update available" },
-      headings: { en: notificationData.title || "OAU ExamGuard" },
-      big_picture: notificationData.image || "https://oau.examguard.com.ng/logo.png",
-      large_icon: notificationData.icon || "https://oau.examguard.com.ng/logo.png",
-      data: {
-        url: notificationData.url || "",
-        type: notificationData.type || "exam",
-        examCode: notificationData.examCode || ""
-      },
-      include_external_user_ids: [userId],
-      ios_badgeType: "Increase",
-      ios_badgeCount: 1,
-      android_channel_id: "exam_notifications",
-      priority: 10
-    };
-
-    const response = await oneSignalClient.createNotification(notification);
-    console.log(`✓ Notification sent to user '${userId}':`, response.body.id);
-    return response.body;
-  } catch (err) {
-    console.error(`❌ Notification to user '${userId}' failed:`, err.message);
-    return null;
-  }
-}
-
-// Export initialization status for debugging
 export function isOneSignalEnabled() {
-  return oneSignalClient !== null;
+  return Boolean(getConfig());
+}
+
+async function createPush(payload) {
+  const config = getConfig();
+  if (!config) {
+    console.warn("[Push] OneSignal is not configured; notification skipped.");
+    return null;
   }
+
+  const response = await fetch(API_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Authorization": `Basic ${config.apiKey}`
+    },
+    body: JSON.stringify({ app_id: config.appId, ...payload })
+  });
+
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const message = result.errors ? JSON.stringify(result.errors) : `OneSignal HTTP ${response.status}`;
+    throw new Error(message);
+  }
+  return result;
+}
+
+function buildContent(data = {}) {
+  const title = String(data.title || "ExamGuard notification").slice(0, 120);
+  const message = String(data.message || "You have a new update.").slice(0, 2000);
+  const customData = { ...(data.data || {}) };
+  if (data.url) customData.url = data.url;
+  if (data.type) customData.type = data.type;
+
+  const payload = {
+    headings: { en: title },
+    contents: { en: message },
+    data: customData,
+    priority: 10
+  };
+  if (data.url) payload.url = data.url;
+  if (data.image) payload.chrome_web_image = data.image;
+  if (data.icon) payload.chrome_web_icon = data.icon;
+  return payload;
+}
+
+export async function sendNotificationToUser(userId, notificationData = {}) {
+  if (!userId) throw new Error("A user ID is required for a targeted push notification.");
+  return createPush({
+    ...buildContent(notificationData),
+    include_external_user_ids: [String(userId)],
+    channel_for_external_user_ids: "push"
+  });
+}
+
+export async function sendNotificationToUsers(userIds, notificationData = {}) {
+  const ids = [...new Set((Array.isArray(userIds) ? userIds : []).map(String).filter(Boolean))];
+  if (!ids.length) throw new Error("At least one user ID is required.");
+  return createPush({
+    ...buildContent(notificationData),
+    include_external_user_ids: ids,
+    channel_for_external_user_ids: "push"
+  });
+}
+
+export async function sendNotificationToSegment(segment, notificationData = {}) {
+  if (!segment) throw new Error("A OneSignal segment is required.");
+  return createPush({
+    ...buildContent(notificationData),
+    included_segments: [String(segment)]
+  });
+}
+
+export async function sendNotificationToAllUsers(notificationData = {}) {
+  return sendNotificationToSegment("Subscribed Users", notificationData);
+}
