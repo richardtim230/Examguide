@@ -25,7 +25,6 @@ import liveclassRoutes, { setupLiveClassSocket } from './routes/liveclass.js';
 import { Server } from 'socket.io';
 import http from "http";
 import { Server as IOServer } from "socket.io";
-import OneSignal from "onesignal-node";
 import studentRouter from "./routes/studentDashboard.js";
 import chatbotRoutes from "./routes/chatbot.js";
 import authMiddleware from "./middleware/auth.js";
@@ -169,72 +168,7 @@ async function sendBlogNotification({ title, message, url }) {
     body: JSON.stringify(payload)
   });
 }
-// ============ PUSH NOTIFICATION SERVICE ============
-
-// 1. Add this to your index.js (backend)
-
-const oneSignalClient = new OneSignal.Client({
-  userAuthKey: process.env.ONESIGNAL_USER_AUTH_KEY,
-  app: {
-    appAuthKey: process.env.ONESIGNAL_APP_AUTH_KEY,
-    id: process.env.ONESIGNAL_APP_ID
-  }
-});
-
-// ============ FUNCTION: Send Notification to All Users ============
-async function sendNotificationToAllUsers(notificationData) {
-  try {
-    const notification = {
-      contents: { en: notificationData.message },
-      headings: { en: notificationData.title },
-      big_picture: notificationData.image || "",
-      large_icon: notificationData.icon || "",
-      data: {
-        url: notificationData.url || "",
-        type: notificationData.type || "exam",
-        examCode: notificationData.examCode || ""
-      },
-      included_segments: ["All"], // Send to all users
-      ios_badgeType: "Increase",
-      ios_badgeCount: 1
-    };
-
-    const response = await oneSignalClient.createNotification(notification);
-    console.log("✓ Notification sent to all users:", response.body.id);
-    return response.body;
-  } catch (err) {
-    console.error("❌ Failed to send notification:", err.message);
-    return null;
-  }
-}
-
-// ============ FUNCTION: Send Notification to Specific Segment ============
-async function sendNotificationToSegment(segment, notificationData) {
-  try {
-    const notification = {
-      contents: { en: notificationData.message },
-      headings: { en: notificationData.title },
-      big_picture: notificationData.image || "",
-      large_icon: notificationData.icon || "",
-      data: {
-        url: notificationData.url || "",
-        type: notificationData.type || "exam",
-        examCode: notificationData.examCode || ""
-      },
-      included_segments: [segment],
-      ios_badgeType: "Increase",
-      ios_badgeCount: 1
-    };
-
-    const response = await oneSignalClient.createNotification(notification);
-    console.log(`✓ Notification sent to ${segment}:`, response.body.id);
-    return response.body;
-  } catch (err) {
-    console.error("❌ Failed to send notification:", err.message);
-    return null;
-  }
-}
-
+// Push notification delivery is centralized in services/notificationService.js.
 
 const uploadDir = "./uploads/broadcasts";
 if (!fs.existsSync(uploadDir)) {
@@ -289,6 +223,7 @@ import questionSetRoutes from "./routes/questionsets.js";
 import resultsRoutes from "./routes/results.js";
 import scheduleRoutes from "./routes/schedule.js";
 import notificationsRoutes from "./routes/notifications.js";
+import pushNotificationsRoutes from "./routes/pushNotifications.js";
 import adminStatsRoutes from "./routes/adminStats.js";
 import superadminRoutes from "./routes/superadmin.js";
 import messagesRoutes from "./routes/messages.js";
@@ -3914,6 +3849,7 @@ app.use("/api/past-questions", pastQuestionsRoutes);
 app.use("/uploads/questions", express.static(path.join(process.cwd(), "uploads/questions")));
 app.use("/api/schedules", scheduleRoutes);
 app.use("/api/notifications", notificationsRoutes);
+app.use("/api/push", pushNotificationsRoutes);
 app.use("/api/tutors", tutorsRoutes);
 app.use("/api/adminstats", adminStatsRoutes);
 app.use("/api/admin", adminRoutes);
