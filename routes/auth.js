@@ -80,10 +80,15 @@ router.post("/register", uploadMultiple, async (req, res) => {
     if (!username || !password) return res.status(400).json({ message: "All fields required" });
     if (username.length < 3) return res.status(400).json({ message: "Username must be at least 3 characters" });
 
+    const normalizedEmail = String(email || "").trim().toLowerCase();
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return res.status(400).json({ message: "A valid email address is required. You must verify your email before you can log in." });
+    }
+
     const exists = await User.findOne({ username });
     if (exists) return res.status(409).json({ message: "Username already exists" });
     if (email) {
-      const emailExists = await User.findOne({ email: (email || "").toLowerCase() });
+      const emailExists = await User.findOne({ email: normalizedEmail });
       if (emailExists) return res.status(409).json({ message: "Email already in use" });
     }
 
@@ -213,7 +218,7 @@ if (!profilePicUrl && faceImageUrl) {
       role: role || "student",
       faculty: facultyId,
       department: departmentId,
-      email: email || "",
+      email: normalizedEmail,
       level: level || "",
       phone: phone || "",
       fullname: fullname || "",
@@ -234,14 +239,20 @@ if (!profilePicUrl && faceImageUrl) {
     const user = new User(userPayload);
     await user.save();
 
+    let verificationEmailSent = false;
     if (user.email) {
       const frontendOrigin = String(process.env.FRONTEND_ORIGIN || process.env.FROTEND_ORIGIN || "https://oau.examguard.com.ng").replace(/\/$/, "");
       const verifyUrl = `${frontendOrigin}/verify-email?token=${encodeURIComponent(user.emailVerificationToken)}&id=${user._id}`;
-      sendEmail({
+      try {
+        await sendEmail({
         to: user.email,
         subject: "Verify your email - Welcome to ExamCompass",
         html: `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:28px;color:#172033"><h2 style="color:#123b70">Welcome to ExamCompass, ${String(user.fullname || user.username || "there").replace(/[&<>\"']/g, "")}!</h2><p>Please confirm your email address to secure your account and access ExamCompass.</p><p style="margin:28px 0"><a href="${verifyUrl}" style="background:#1557a0;color:#fff;padding:13px 22px;border-radius:8px;text-decoration:none;font-weight:700">Verify my email</a></p><p>If the button does not work, copy this link into your browser:<br><a href="${verifyUrl}">${verifyUrl}</a></p><p>If you did not create this account, you can ignore this email.</p><p>Regards,<br><strong>ExamCompass Team</strong></p></div>`
-      }).catch(err => console.error("[Resend] Registration verification email failed:", err.message));
+        });
+        verificationEmailSent = true;
+      } catch (emailError) {
+        console.error("[Resend] Registration verification email failed:", emailError.message);
+      }
     }
 
     if (referralAmbassador) {
@@ -269,7 +280,27 @@ if (!profilePicUrl && faceImageUrl) {
 
     await DeviceRegistration.create({ deviceId, userId: user._id });
 
-    return res.status(201).json({ message: "Registration successful. Face enrollment complete.", verificationScore: normalizedScore, profilePic: profilePicUrl, faceRegistered: true });
+    if (!verificationEmailSent) {
+      return res.status(503).json({
+        success: false,
+        code: "VERIFICATION_EMAIL_NOT_SENT",
+        registrationPending: true,
+        emailVerified: false,
+        message: "Your account has been created but registration is not complete. We could not send the verification email. Please use Resend Verification and try again."
+      });
+    }
+
+    return res.status(202).json({
+      success: false,
+      code: "EMAIL_VERIFICATION_REQUIRED",
+      registrationPending: true,
+      emailVerified: false,
+      verificationEmailSent: true,
+      message: "Face enrollment is complete. Your account is pending email verification. Open the verification link sent to your email before logging in.",
+      verificationScore: normalizedScore,
+      profilePic: profilePicUrl,
+      faceRegistered: true
+    });
   } catch (err) {
     console.error("register error:", err);
     return res.status(500).json({ message: "Server error", error: err.message });
@@ -454,6 +485,14 @@ router.post("/login", async (req, res) => {
     if (!user) return res.status(401).json({ message: "Invalid username or password" });
     const pwOk = await user.comparePassword(password);
     if (!pwOk) return res.status(401).json({ message: "Invalid username or password" });
+    if (user.emailVerified !== true) {
+      return res.status(403).json({
+        success: false,
+        code: "EMAIL_NOT_VERIFIED",
+        emailVerified: false,
+        message: "Please verify your email address before logging in. Check your inbox or request a new verification email."
+      });
+    }
     const payload = { id: user._id, username: user.username, role: user.role };
     const token = jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES });
     await User.findByIdAndUpdate(user._id, { lastLoginAt: new Date() }).exec();
