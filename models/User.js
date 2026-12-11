@@ -260,7 +260,8 @@ const UserSchema = new Schema({
     referenceId: {
       type: mongoose.Schema.Types.Mixed,
       default: null
-    }
+    },
+    status: { type: String, enum: ["pending", "credited", "cancelled"], default: "credited" }
   }],
 
   lastLoginAt: { type: Date },
