@@ -3,11 +3,11 @@ import AffiliateV2 from "../models/AffiliateV2.js";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
-import postmark from "postmark";
+import { sendBrevoEmail } from "../services/brevoEmailService.js";
 import { authenticate, authorizeRole } from "../middleware/authenticate.js";
 
 const router = express.Router();
-const client = new postmark.ServerClient(process.env.POSTMARK_API_TOKEN || "");
+
 
 /**
  * POST /api/affiliates/register
@@ -132,7 +132,7 @@ router.post("/register", async (req, res) => {
       );
 
       // Send email to affiliate
-      await client.sendEmail({
+      await sendBrevoEmail({
         From: "affiliates@examguard.com.ng",
         To: normalizedEmail,
         Subject: `Welcome to ExamGuard Affiliate Program - Code: ${newAffiliate.affiliateCode}`,
@@ -140,7 +140,7 @@ router.post("/register", async (req, res) => {
       });
 
       // Send to internal team
-      await client.sendEmail({
+      await sendBrevoEmail({
         From: "affiliates@examguard.com.ng",
         To: process.env.ADMIN_EMAIL || "richardochuko14@gmail.com",
         ReplyTo: normalizedEmail,
@@ -438,7 +438,7 @@ router.post("/admin/approve/:id", authenticate, authorizeRole("admin", "superadm
     // Send approval email
     try {
       const approvalEmail = getApprovalEmail(affiliate);
-      await client.sendEmail({
+      await sendBrevoEmail({
         From: "affiliates@examguard.com.ng",
         To: affiliate.email,
         Subject: `Account Approved! Welcome to ExamGuard Affiliate (${affiliate.affiliateCode})`,
@@ -485,7 +485,7 @@ router.post("/admin/reject/:id", authenticate, authorizeRole("admin", "superadmi
     // Send rejection email
     try {
       const rejectionEmail = getRejectionEmail(affiliate);
-      await client.sendEmail({
+      await sendBrevoEmail({
         From: "affiliates@examguard.com.ng",
         To: affiliate.email,
         Subject: `ExamGuard Affiliate Application - Update`,

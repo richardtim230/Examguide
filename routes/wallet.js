@@ -32,6 +32,7 @@ import mongoose from "mongoose";
 import crypto from "crypto";
 import User from "../models/User.js";
 import authMiddleware from "../middleware/auth.js";
+import { sendUserTransactionEmail } from "../services/brevoEmailService.js";
 
 const router = express.Router();
 
@@ -372,6 +373,9 @@ async function completeFunding(reference) {
       result = { alreadyProcessed: false, transaction: currentTx };
     });
     await processPendingReferralReward(tx.user).catch(err => console.error("[ReferralReward] release after funding failed:", err));
+    if (!result.alreadyProcessed) {
+      await sendUserTransactionEmail(tx.user, "wallet_funded", { amount: requestedNaira, reference, description: "Paystack wallet funding" });
+    }
     return result;
   } finally {
     await session.endSession();
@@ -696,6 +700,7 @@ router.post("/webhook", async (req, res) => {
     }
     if (duplicate) return res.status(200).json({ received: true, duplicate: true });
     await processPendingReferralReward(wallet.user).catch(err => console.error("[ReferralReward] release after DVA funding failed:", err));
+    await sendUserTransactionEmail(wallet.user, "wallet_funded", { amount, reference, description: "Paystack dedicated virtual account bank transfer" });
     console.info("[Wallet][DVA] Student wallet credited", { walletId: String(wallet._id), userId: String(wallet.user), reference, amount, receiverAccountLast4: receiverNumber.slice(-4) });
     return res.status(200).json({ received: true, handled: "student_wallet_dva" });
   } catch (error) {
@@ -762,6 +767,7 @@ router.post("/points/purchase", authMiddleware, async (req, res) => {
 
       response = { points, creditPoints: user.creditPoints, personalWalletBalance: wallet.balance, reference };
     });
+    await sendUserTransactionEmail(userId, "points_purchased", { amount, points: response.points, reference: response.reference, description: "Personal wallet credit-points purchase" });
     res.json({ success: true, message: "Credit points purchased successfully.", ...response });
   } catch (error) {
     console.error("[Wallet] points purchase error:", error);
@@ -976,6 +982,7 @@ router.post("/withdraw", authMiddleware, async (req, res) => {
         metadata: { withdrawalId: String(withdrawal._id) }
       }], { session });
     });
+    await sendUserTransactionEmail(userId, "withdrawal_requested", { amount, reference: withdrawal.reference, description: "Earned cash withdrawal request" });
     res.status(201).json({ success: true, message: "Withdrawal request submitted for review.", withdrawal });
   } catch (error) {
     res.status(error.status || 500).json({ message: error.message || "Unable to submit withdrawal request." });
@@ -1013,9 +1020,12 @@ export async function creditEarnedCash(userId, amountInput, description = "Platf
   const session = await mongoose.startSession();
   try {
     let updatedWallet;
+    let earningReference = reference || null;
+    let newlyCredited = false;
     await session.withTransaction(async () => {
       const wallet = await getWallet(userId, session);
-      const ref = reference || makeReference("EARN");
+      const ref = earningReference || makeReference("EARN");
+      earningReference = ref;
       const existing = await WalletTransaction.findOne({ reference: ref }).session(session);
       if (existing) {
         updatedWallet = wallet;
@@ -1024,6 +1034,7 @@ export async function creditEarnedCash(userId, amountInput, description = "Platf
       wallet.earnedCashBalance = naira(wallet.earnedCashBalance + amount);
       wallet.totalEarned = naira(wallet.totalEarned + amount);
       await wallet.save({ session });
+      newlyCredited = true;
       await WalletTransaction.create([{
         user: userId,
         wallet: wallet._id,
@@ -1039,6 +1050,9 @@ export async function creditEarnedCash(userId, amountInput, description = "Platf
       }], { session });
       updatedWallet = wallet;
     });
+    if (newlyCredited) {
+      await sendUserTransactionEmail(userId, "earned_cash_credited", { amount, reference: earningReference, description });
+    }
     return updatedWallet;
   } finally {
     await session.endSession();
@@ -1141,6 +1155,7 @@ router.post("/admin/withdrawals/:id/process", authMiddleware, async (req, res) =
     } finally {
       await session.endSession();
     }
+    await sendUserTransactionEmail(updated.user, status === "paid" ? "withdrawal_paid" : "withdrawal_rejected", { amount: updated.amount, reference: updated.reference, description: updated.adminNote || `Withdrawal ${status}` });
     res.json({ success: true, message: `Withdrawal marked ${status}.`, withdrawal: updated });
   } catch (error) {
     res.status(error.status || 500).json({ message: error.message || "Unable to process withdrawal." });

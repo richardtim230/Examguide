@@ -1,12 +1,10 @@
 import express from "express";
 import School from "../models/School.js";
 import { authenticate, authorizeRole } from "../middleware/authenticate.js";
-import postmark from "postmark";
+import { sendBrevoEmail } from "../services/brevoEmailService.js";
 
 const router = express.Router();
 
-// Initialize Postmark client (same as in index.js)
-const client = new postmark.ServerClient(process.env.POSTMARK_API_TOKEN || "");
 
 /**
  * POST /api/schools/register
@@ -278,7 +276,7 @@ router.post("/register", async (req, res) => {
       `;
 
       // Send email to school admin
-      await client.sendEmail({
+      await sendBrevoEmail({
         From: "richardochuko@examguard.com.ng",
         To: adminEmail,
         Subject: `Welcome to ExamGuard - Registration Confirmation [${newSchool.schoolId}]`,
@@ -286,7 +284,7 @@ router.post("/register", async (req, res) => {
       });
 
       // Send notification to internal team
-      await client.sendEmail({
+      await sendBrevoEmail({
         From: "richardochuko@examguard.com.ng",
         To: process.env.ADMIN_EMAIL || "richardochuko14@gmail.com",
         Subject: `[NEW] School Registration: ${schoolName} [${newSchool.schoolId}]`,
@@ -586,7 +584,7 @@ router.post("/admin/:id/activate", authenticate, authorizeRole("admin", "superad
 
     // Send activation email
     try {
-      await client.sendEmail({
+      await sendBrevoEmail({
         From: "richardochuko@examguard.com.ng",
         To: school.adminEmail,
         Subject: `Your ExamGuard School Account is Active! [${school.schoolId}]`,

@@ -13,6 +13,7 @@ import { descriptorFromBuffer, loadFaceModels } from "../lib/face-verify-setup.j
 import { euclideanDistance, averageDescriptors, encryptDescriptor, decryptDescriptor } from "../lib/face-verify-helpers.js";
 import { uploadMultiple } from "../middleware/multer.js";
 import authMiddleware from "../middleware/auth.js";
+import { sendBrevoEmail } from "../services/brevoEmailService.js";
 import { processPendingReferralReward } from "./wallet.js";
 import { authenticate, authorizeRole } from "../middleware/authenticate.js";
 
@@ -232,6 +233,16 @@ if (!profilePicUrl && faceImageUrl) {
 
     const user = new User(userPayload);
     await user.save();
+
+    if (user.email) {
+      const frontendOrigin = String(process.env.FRONTEND_ORIGIN || process.env.FROTEND_ORIGIN || "https://oau.examguard.com.ng").replace(/\/$/, "");
+      const verifyUrl = `${frontendOrigin}/verify-email?token=${encodeURIComponent(user.emailVerificationToken)}&id=${user._id}`;
+      sendBrevoEmail({
+        to: user.email,
+        subject: "Verify your email - Welcome to ExamCompass",
+        html: `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:28px;color:#172033"><h2 style="color:#123b70">Welcome to ExamCompass, ${String(user.fullname || user.username || "there").replace(/[&<>\"']/g, "")}!</h2><p>Please confirm your email address to secure your account and access ExamCompass.</p><p style="margin:28px 0"><a href="${verifyUrl}" style="background:#1557a0;color:#fff;padding:13px 22px;border-radius:8px;text-decoration:none;font-weight:700">Verify my email</a></p><p>If the button does not work, copy this link into your browser:<br><a href="${verifyUrl}">${verifyUrl}</a></p><p>If you did not create this account, you can ignore this email.</p><p>Regards,<br><strong>ExamCompass Team</strong></p></div>`
+      }).catch(err => console.error("[Brevo] Registration verification email failed:", err.message));
+    }
 
     if (referralAmbassador) {
       try {
