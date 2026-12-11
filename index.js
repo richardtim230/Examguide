@@ -1133,6 +1133,11 @@ app.get('/api/proxy', async (req, res) => {
       return res.status(400).json({ message: "Username must be at least 3 characters" });
     }
 
+    const normalizedEmail = String(email || "").trim().toLowerCase();
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return res.status(400).json({ message: "A valid email address is required. You must verify your email before you can log in." });
+    }
+
     // Validate userType and set default
     const ALLOWED_USER_TYPES = ["student", "post_utme", "alumni", "staff", "guest"];
     const finalUserType = (typeof userType === "string" && ALLOWED_USER_TYPES.includes(userType)) ? userType : "student";
@@ -1140,8 +1145,8 @@ app.get('/api/proxy', async (req, res) => {
     // Check username/email uniqueness
     const exists = await User.findOne({ username });
     if (exists) return res.status(409).json({ message: "Username already exists" });
-    if (email) {
-      const emailExists = await User.findOne({ email: (email || "").toLowerCase() });
+    if (normalizedEmail) {
+      const emailExists = await User.findOne({ email: normalizedEmail });
       if (emailExists) return res.status(409).json({ message: "Email already in use" });
     }
 
@@ -1236,7 +1241,7 @@ app.get('/api/proxy', async (req, res) => {
       role: role || "student",
       faculty: facultyId,
       department: departmentId,
-      email: email || "",
+      email: normalizedEmail,
       level: level || "",
       phone: phone || "",
       fullname: fullname || "",
@@ -1310,8 +1315,9 @@ app.get('/api/proxy', async (req, res) => {
 
     // Send verification email through Resend if email provided
     let verificationEmailSent = false;
-    if (email) {
-      const verifyUrl = `https://oau.examguard.com.ng/verify-email?token=${verificationToken}&id=${user._id}`;
+    if (normalizedEmail) {
+      const frontendOrigin = String(process.env.FRONTEND_ORIGIN || process.env.FROTEND_ORIGIN || "https://oau.examguard.com.ng").replace(/\/$/, "");
+      const verifyUrl = `${frontendOrigin}/verify-email?token=${encodeURIComponent(verificationToken)}&id=${user._id}`;
       try {
         await sendEmail({
           From: "richardochuko@examguard.com.ng",
@@ -1336,11 +1342,23 @@ app.get('/api/proxy', async (req, res) => {
       }
     }
 
-    res.status(201).json({
-      message: verificationEmailSent
-        ? "Registration successful. A verification email has been accepted for delivery. Please check your inbox and spam folder."
-        : "Registration successful, but the verification email could not be sent. Please use Resend Verification or contact support.",
-      verificationEmailSent,
+    if (!verificationEmailSent) {
+      return res.status(503).json({
+        success: false,
+        code: "VERIFICATION_EMAIL_NOT_SENT",
+        registrationPending: true,
+        emailVerified: false,
+        message: "Your account has been created but registration is not complete. We could not send the verification email. Please use Resend Verification and try again."
+      });
+    }
+
+    return res.status(202).json({
+      success: false,
+      code: "EMAIL_VERIFICATION_REQUIRED",
+      registrationPending: true,
+      emailVerified: false,
+      verificationEmailSent: true,
+      message: "Almost done! Your account is pending email verification. Open the verification link sent to your email before logging in.",
       profilePic: profilePicUrl
     });
   } catch (e) {
@@ -1659,6 +1677,15 @@ app.post("/api/aut/login", async (req, res) => {
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch)
       return res.status(401).json({ message: "Invalid username or password" });
+
+    if (user.emailVerified !== true) {
+      return res.status(403).json({
+        success: false,
+        code: "EMAIL_NOT_VERIFIED",
+        emailVerified: false,
+        message: "Please verify your email address before logging in. Check your inbox or request a new verification email."
+      });
+    }
 
     // ---- AUTO-GENERATE studentId IF MISSING ----
     function generateStudentId() {
