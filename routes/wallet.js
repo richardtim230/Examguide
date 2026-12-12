@@ -45,6 +45,20 @@ export const TASK_POINT_VALUE_NAIRA = Number(process.env.TASK_POINT_VALUE_NAIRA 
 const MIN_WITHDRAWAL = Number(process.env.WALLET_MIN_WITHDRAWAL_NAIRA || 500);
 const DVA_LOCK_MS = 3 * 60 * 1000;
 
+// Push notifications are best-effort: transaction commits must never fail
+// because OneSignal is unavailable or returns an error.
+async function notifyWalletUser(userId, notificationData, label = "Wallet transaction") {
+  try {
+    await sendNotificationToUser(userId, notificationData);
+  } catch (pushError) {
+    console.error(`[Wallet][Push] ${label} notification failed:`, pushError);
+  }
+}
+
+function formatNaira(amount) {
+  return `₦${Number(amount || 0).toLocaleString("en-NG", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
 const walletSchema = new mongoose.Schema({
   user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, unique: true, index: true },
   currency: { type: String, default: "NGN" },
@@ -375,7 +389,17 @@ async function completeFunding(reference) {
     });
     await processPendingReferralReward(tx.user).catch(err => console.error("[ReferralReward] release after funding failed:", err));
     if (!result.alreadyProcessed) {
-      await sendUserTransactionEmail(tx.user, "wallet_funded", { amount: requestedNaira, reference, description: "Paystack wallet funding", direction: "credit", status: "successful", balanceType: "personal_wallet", date: new Date() });
+      await notifyWalletUser(tx.user, {
+        title: "Wallet funded successfully",
+        message: `${formatNaira(requestedNaira)} has been added to your personal wallet.`,
+        type: "wallet_funded", url: "/personal-wallet.html",
+        data: { reference, amount: requestedNaira, direction: "credit", status: "successful", balanceType: "personal_wallet", transactionType: "funding" }
+      }, "Wallet funding");
+      try {
+        await sendUserTransactionEmail(tx.user, "wallet_funded", { amount: requestedNaira, reference, description: "Paystack wallet funding", direction: "credit", status: "successful", balanceType: "personal_wallet", date: new Date() });
+      } catch (emailError) {
+        console.error("[Wallet][Email] Funding email failed:", emailError);
+      }
     }
     return result;
   } finally {
@@ -443,7 +467,17 @@ async function migrateLegacyTaskPointsToCash(userId, taskPoints) {
       result = wallet;
     });
     if (migrationEmail) {
-      await sendUserTransactionEmail(userId, "earned_cash_credited", { ...migrationEmail, direction: "credit", status: "successful", balanceType: "earned_cash", date: new Date() });
+      await notifyWalletUser(userId, {
+        title: "Legacy earnings converted",
+        message: `${formatNaira(migrationEmail.amount)} has been added to your withdrawable earned-cash balance.`,
+        type: "earned_cash_credited", url: "/personal-wallet.html",
+        data: { ...migrationEmail, direction: "credit", status: "successful", balanceType: "earned_cash", transactionType: "earned_cash_credit", source: "legacy_task_points_migration" }
+      }, "Legacy earnings migration");
+      try {
+        await sendUserTransactionEmail(userId, "earned_cash_credited", { ...migrationEmail, direction: "credit", status: "successful", balanceType: "earned_cash", date: new Date() });
+      } catch (emailError) {
+        console.error("[Wallet][Email] Legacy earnings migration email failed:", emailError);
+      }
     }
     return result;
   } finally {
@@ -706,7 +740,17 @@ router.post("/webhook", async (req, res) => {
     }
     if (duplicate) return res.status(200).json({ received: true, duplicate: true });
     await processPendingReferralReward(wallet.user).catch(err => console.error("[ReferralReward] release after DVA funding failed:", err));
-    await sendUserTransactionEmail(wallet.user, "wallet_funded", { amount, reference, description: "Paystack dedicated virtual account bank transfer", direction: "credit", status: "successful", balanceType: "personal_wallet", date: new Date(verified.paid_at || Date.now()) });
+    await notifyWalletUser(wallet.user, {
+      title: "Wallet deposit received",
+      message: `${formatNaira(amount)} has been credited to your wallet by bank transfer.`,
+      type: "wallet_funded", url: "/personal-wallet.html",
+      data: { reference, amount, direction: "credit", status: "successful", balanceType: "personal_wallet", transactionType: "funding", source: "paystack_dva" }
+    }, "Dedicated-account funding");
+    try {
+      await sendUserTransactionEmail(wallet.user, "wallet_funded", { amount, reference, description: "Paystack dedicated virtual account bank transfer", direction: "credit", status: "successful", balanceType: "personal_wallet", date: new Date(verified.paid_at || Date.now()) });
+    } catch (emailError) {
+      console.error("[Wallet][Email] Dedicated-account funding email failed:", emailError);
+    }
     console.info("[Wallet][DVA] Student wallet credited", { walletId: String(wallet._id), userId: String(wallet.user), reference, amount, receiverAccountLast4: receiverNumber.slice(-4) });
     return res.status(200).json({ received: true, handled: "student_wallet_dva" });
   } catch (error) {
@@ -1012,7 +1056,17 @@ router.post("/withdraw", authMiddleware, async (req, res) => {
         metadata: { withdrawalId: String(withdrawal._id) }
       }], { session });
     });
-    await sendUserTransactionEmail(userId, "withdrawal_requested", { amount, reference: withdrawal.reference, description: "Earned cash withdrawal request", direction: "debit", status: "pending", balanceType: "earned_cash", date: new Date() });
+    await notifyWalletUser(userId, {
+      title: "Withdrawal request submitted",
+      message: `Your ${formatNaira(amount)} earned-cash withdrawal request is awaiting review.`,
+      type: "withdrawal_requested", url: "/personal-wallet.html",
+      data: { amount, reference: withdrawal.reference, direction: "debit", status: "pending", balanceType: "earned_cash", transactionType: "withdrawal" }
+    }, "Withdrawal request");
+    try {
+      await sendUserTransactionEmail(userId, "withdrawal_requested", { amount, reference: withdrawal.reference, description: "Earned cash withdrawal request", direction: "debit", status: "pending", balanceType: "earned_cash", date: new Date() });
+    } catch (emailError) {
+      console.error("[Wallet][Email] Withdrawal-request email failed:", emailError);
+    }
     res.status(201).json({ success: true, message: "Withdrawal request submitted for review.", withdrawal });
   } catch (error) {
     res.status(error.status || 500).json({ message: error.message || "Unable to submit withdrawal request." });
@@ -1081,7 +1135,17 @@ export async function creditEarnedCash(userId, amountInput, description = "Platf
       updatedWallet = wallet;
     });
     if (newlyCredited) {
-      await sendUserTransactionEmail(userId, "earned_cash_credited", { amount, reference: earningReference, description, direction: "credit", status: "successful", balanceType: "earned_cash", date: new Date() });
+      await notifyWalletUser(userId, {
+        title: "Earnings credited",
+        message: `${formatNaira(amount)} in earned cash has been added to your withdrawable balance.`,
+        type: "earned_cash_credited", url: "/personal-wallet.html",
+        data: { amount, reference: earningReference, description, direction: "credit", status: "successful", balanceType: "earned_cash", transactionType: "earned_cash_credit" }
+      }, "Earned-cash credit");
+      try {
+        await sendUserTransactionEmail(userId, "earned_cash_credited", { amount, reference: earningReference, description, direction: "credit", status: "successful", balanceType: "earned_cash", date: new Date() });
+      } catch (emailError) {
+        console.error("[Wallet][Email] Earned-cash email failed:", emailError);
+      }
     }
     return updatedWallet;
   } finally {
@@ -1185,7 +1249,20 @@ router.post("/admin/withdrawals/:id/process", authMiddleware, async (req, res) =
     } finally {
       await session.endSession();
     }
-    await sendUserTransactionEmail(updated.user, status === "paid" ? "withdrawal_paid" : "withdrawal_rejected", { amount: updated.amount, reference: updated.reference, description: updated.adminNote || `Withdrawal ${status}`, direction: status === "paid" ? "debit" : "credit", status: status === "paid" ? "successful" : "successful", balanceType: "earned_cash", date: updated.processedAt || new Date() });
+    const withdrawalResult = status === "paid" ? "paid" : "returned";
+    await notifyWalletUser(updated.user, {
+      title: status === "paid" ? "Withdrawal paid" : "Withdrawal not paid — funds returned",
+      message: status === "paid"
+        ? `Your ${formatNaira(updated.amount)} withdrawal has been marked as paid.`
+        : `Your ${formatNaira(updated.amount)} withdrawal was ${status}; the funds have been returned to your earned-cash balance.`,
+      type: status === "paid" ? "withdrawal_paid" : "withdrawal_rejected", url: "/personal-wallet.html",
+      data: { amount: updated.amount, reference: updated.reference, direction: status === "paid" ? "debit" : "credit", status: "successful", balanceType: "earned_cash", transactionType: status === "paid" ? "withdrawal" : "withdrawal_reversal", outcome: withdrawalResult }
+    }, "Withdrawal finalization");
+    try {
+      await sendUserTransactionEmail(updated.user, status === "paid" ? "withdrawal_paid" : "withdrawal_rejected", { amount: updated.amount, reference: updated.reference, description: updated.adminNote || `Withdrawal ${status}`, direction: status === "paid" ? "debit" : "credit", status: "successful", balanceType: "earned_cash", date: updated.processedAt || new Date() });
+    } catch (emailError) {
+      console.error("[Wallet][Email] Withdrawal-finalization email failed:", emailError);
+    }
     res.json({ success: true, message: `Withdrawal marked ${status}.`, withdrawal: updated });
   } catch (error) {
     res.status(error.status || 500).json({ message: error.message || "Unable to process withdrawal." });
