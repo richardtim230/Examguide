@@ -1,6 +1,7 @@
 import User from "../models/User.js";
 import { randomUUID } from "crypto";
 import { creditEarnedCash, TASK_POINT_VALUE_NAIRA } from "../routes/wallet.js";
+import { sendNotificationToUser } from "../services/notificationService.js";
 
 export const awardTaskPoints = async (user, points, opts = {}) => {
     const userId = user?._id || user;
@@ -68,6 +69,29 @@ export const awardTaskPoints = async (user, points, opts = {}) => {
             earningReference,
             { source: "task_points", taskPoints: pointsHalf, pointValueNaira: TASK_POINT_VALUE_NAIRA, rewardKey: key, rewardType: opts.type || "task" }
         );
+    }
+
+    // Notify only after the reward has been committed. Duplicate reward attempts
+    // return above and therefore cannot generate another push notification.
+    try {
+        const creditedPoints = creditHalf;
+        const earnedPoints = pointsHalf;
+        await sendNotificationToUser(userId, {
+            title: opts.title || "You received a reward",
+            message: `${p.toLocaleString("en-NG")} reward points have been added to your account.`,
+            type: "task_reward",
+            url: "/dashboard.html",
+            data: {
+                rewardKey: key,
+                referenceId,
+                rewardType: opts.type || "task",
+                totalPoints: p,
+                creditPointsAdded: creditedPoints,
+                pointsAdded: earnedPoints
+            }
+        });
+    } catch (pushError) {
+        console.error("[Rewards][Push] Task reward notification failed:", pushError);
     }
 
     return updatedUser;
