@@ -436,6 +436,9 @@ router.post("/google", async (req, res) => {
     return res.json({
       token,
       user: user.toJSON(),
+      // Use this stable MongoDB ID as the OneSignal External ID in the browser
+      // after storing the auth token/user and completing sign-in.
+      onesignalUserId: String(user._id),
       isNewUser
     });
   } catch (err) {
@@ -457,7 +460,13 @@ router.post("/login", async (req, res) => {
     const payload = { id: user._id, username: user.username, role: user.role };
     const token = jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES });
     await User.findByIdAndUpdate(user._id, { lastLoginAt: new Date() }).exec();
-    return res.json({ token, user: user.toJSON() });
+    return res.json({
+      token,
+      user: user.toJSON(),
+      // The frontend should call OneSignal.login(onesignalUserId) after sign-in,
+      // or dispatch examguard:auth-changed after saving token/user.
+      onesignalUserId: String(user._id)
+    });
   } catch (err) {
     console.error("login error:", err);
     return res.status(500).json({ message: "Server error" });
