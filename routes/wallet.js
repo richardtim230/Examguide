@@ -773,26 +773,31 @@ router.post("/points/purchase", authMiddleware, async (req, res) => {
 
       response = { points, creditPoints: user.creditPoints, personalWalletBalance: wallet.balance, reference };
     });
-    await sendUserTransactionEmail(userId, "points_purchased", { amount, points: response.points, reference: response.reference, description: "Personal wallet credit-points purchase", direction: "debit", status: "successful", balanceType: "personal_wallet", date: new Date() });
+    // The wallet transaction and credit-point balance are committed before any
+    // external notification is attempted. A push failure must not undo the purchase.
+    try {
+      await sendNotificationToUser(userId, {
+        title: "Credit points purchased successfully",
+        message: `${Number(response.points).toLocaleString("en-NG")} credit points have been added to your ExamGuard account.`,
+        type: "wallet_points_purchased",
+        url: "/personal-wallet.html",
+        data: {
+          reference: response.reference,
+          points: response.points,
+          creditPoints: response.creditPoints,
+          amount,
+          transactionType: "points_purchase"
+        }
+      });
+    } catch (pushError) {
+      console.error("[Wallet][Push] Credit-points purchase notification failed:", pushError);
+    }
 
-    // Push is sent only after the wallet debit, points credit and ledger entry commit.
-    // A push-provider failure must never reverse or fail an already completed purchase.
-    await sendNotificationToUser(userId, {
-      title: "Credit points purchased successfully",
-      message: `${Number(response.points).toLocaleString("en-NG")} credit points have been added to your ExamGuard account.`,
-      url: "/personal-wallet.html",
-      type: "points_purchased",
-      data: {
-        points: response.points,
-        creditPoints: response.creditPoints,
-        amount,
-        reference: response.reference
-      }
-    }).catch(error => {
-      console.error("[Wallet][Push] Credit-points purchase notification failed:", error.message);
-      return null;
-    });
-
+    try {
+      await sendUserTransactionEmail(userId, "points_purchased", { amount, points: response.points, reference: response.reference, description: "Personal wallet credit-points purchase", direction: "debit", status: "successful", balanceType: "personal_wallet", date: new Date() });
+    } catch (emailError) {
+      console.error("[Wallet][Email] Credit-points purchase email failed:", emailError);
+    }
     res.json({ success: true, message: "Credit points purchased successfully.", ...response });
   } catch (error) {
     console.error("[Wallet] points purchase error:", error);
