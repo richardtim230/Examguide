@@ -15,6 +15,7 @@ import fetch from 'node-fetch';
 import tutorsRoutes from "./routes/tutors.js";
 import Faculty from "./models/Faculty.js";
 import Department from "./models/Department.js";
+import User from "./models/User.js";
 import departmentPortalRoutes from "./routes/departmentPortal.js";
 const router = express.Router();
 import cloudinary from 'cloudinary';
@@ -259,7 +260,6 @@ import myPostsRoutes from './routes/myPosts.js';
 import accountSettingsRouter from './routes/accountSettings.js';
 import taxonomyRoutes from './routes/taxonomy.js';
 import buyerDashboardRoutes from "./routes/buyerDashboard.js";
-import User from "./models/User.js";
 import ambassadorRoutes from "./routes/ambassadors.js";
 import resourcesRoutes from "./routes/resources.js";
 import Progress from "./models/Progress.js";
@@ -549,6 +549,16 @@ mongoose.connect(MONGODB_URI)
 
 app.use("/api/users", usersRoutes);
 
+// Institution directory for the central academic administration page.
+app.get("/api/institutions", async (req, res) => {
+  try {
+    const institutions = await Institution.find().sort({ name: 1 }).select("name abbreviation slug domain isDefault");
+    res.json(institutions);
+  } catch (e) {
+    res.status(500).json({ message: "Unable to load institutions." });
+  }
+});
+
 // ===== INSTITUTION-SCOPED FACULTY ROUTES =====
 app.get("/api/faculties", async (req, res) => {
   try {
@@ -581,6 +591,17 @@ app.put("/api/faculties/:id", authenticate, authorizeRole("admin", "superadmin")
     }
     await faculty.save(); res.json(faculty);
   } catch (e) { res.status(e.code === 11000 ? 409 : 400).json({ message: e.message }); }
+});
+
+app.delete("/api/faculties/:id", authenticate, authorizeRole("admin", "superadmin"), async (req, res) => {
+  try {
+    const faculty = await Faculty.findById(req.params.id);
+    if (!faculty) return res.status(404).json({ message: "Faculty not found." });
+    const linked = await Department.exists({ faculty: faculty._id });
+    if (linked) return res.status(409).json({ message: "This faculty still has departments. Move or remove those departments before deleting it." });
+    await faculty.deleteOne();
+    res.json({ success: true, message: "Faculty deleted." });
+  } catch (e) { res.status(400).json({ message: e.message }); }
 });
 
 // Department portal subdomains use a short department label + official school code.
@@ -679,7 +700,7 @@ app.get("/api/departments", async (req, res) => {
     const filter = {};
     if (req.query.institution) filter.institution = req.query.institution;
     if (req.query.faculty) filter.faculty = req.query.faculty;
-    const departments = await Department.find(filter).populate("faculty", "name").populate("institution", "name abbreviation slug").sort({ name: 1 });
+    const departments = await Department.find(filter).populate("faculty", "name").populate("institution", "name abbreviation slug").populate("staff.user", "fullname username email role active status").sort({ name: 1 });
     res.json(departments);
   } catch (e) { res.status(500).json({ message: "Unable to load departments" }); }
 });
@@ -687,7 +708,7 @@ app.get("/api/departments", async (req, res) => {
 // Get department by ID
 app.get("/api/departments/:id", async (req, res) => {
   try {
-    const dept = await Department.findById(req.params.id);
+    const dept = await Department.findById(req.params.id).populate("faculty", "name").populate("institution", "name abbreviation slug").populate("staff.user", "fullname username email role active status");
     if (!dept) return res.status(404).json({ message: "Department not found" });
     res.json(dept);
   } catch (e) {
@@ -700,9 +721,20 @@ app.put("/api/departments/:id", authenticate, authorizeRole("admin", "superadmin
   try {
     const dept = await Department.findById(req.params.id);
     if (!dept) return res.status(404).json({ message: "Department not found" });
-    if (req.body.name !== undefined) dept.name = req.body.name;
-    if (req.body.faculty !== undefined) dept.faculty = req.body.faculty;
+    if (req.body.name !== undefined) dept.name = String(req.body.name).trim();
+    const institutionId = req.body.institution || dept.institution;
+    const institutionDoc = await Institution.findById(institutionId);
+    if (!institutionDoc) return res.status(400).json({ message: "A valid institution is required." });
+    const facultyId = req.body.faculty || dept.faculty;
+    const facultyDoc = await Faculty.findOne({ _id: facultyId, institution: institutionDoc._id });
+    if (!facultyDoc) return res.status(400).json({ message: "The selected faculty does not belong to this institution." });
+    const identityChanged = String(dept.institution || "") !== String(institutionDoc._id) || req.body.name !== undefined;
+    dept.institution = institutionDoc._id;
+    dept.faculty = facultyDoc._id;
+    if (identityChanged) dept.slug = await uniqueDepartmentSlug(dept.name, institutionDoc, dept._id);
     await dept.save();
+    const adminIds = (dept.staff || []).filter(s => s.role === "department_admin").map(s => s.user);
+    if (adminIds.length) await User.updateMany({ _id: { $in: adminIds } }, { $set: { institution: dept.institution, faculty: dept.faculty, department: dept._id } });
     res.json(dept);
   } catch (e) {
     res.status(400).json({ message: e.message });
@@ -714,12 +746,23 @@ app.patch("/api/departments/:id", authenticate, authorizeRole("admin", "superadm
   try {
     const dept = await Department.findById(req.params.id);
     if (!dept) return res.status(404).json({ message: "Department not found" });
-    if (req.body.name !== undefined) dept.name = req.body.name;
-    if (req.body.faculty !== undefined) dept.faculty = req.body.faculty;
+    if (req.body.name !== undefined) dept.name = String(req.body.name).trim();
+    const institutionId = req.body.institution || dept.institution;
+    const institutionDoc = await Institution.findById(institutionId);
+    if (!institutionDoc) return res.status(400).json({ message: "A valid institution is required." });
+    const facultyId = req.body.faculty || dept.faculty;
+    const facultyDoc = await Faculty.findOne({ _id: facultyId, institution: institutionDoc._id });
+    if (!facultyDoc) return res.status(400).json({ message: "The selected faculty does not belong to this institution." });
+    const identityChanged = String(dept.institution || "") !== String(institutionDoc._id) || req.body.name !== undefined;
+    dept.institution = institutionDoc._id;
+    dept.faculty = facultyDoc._id;
+    if (identityChanged) dept.slug = await uniqueDepartmentSlug(dept.name, institutionDoc, dept._id);
     if (req.body.backgroundImage !== undefined) dept.backgroundImage = req.body.backgroundImage;
     if (req.body.subtitle !== undefined) dept.subtitle = req.body.subtitle;
     if (req.body.courses !== undefined) dept.courses = req.body.courses;
     await dept.save();
+    const adminIds = (dept.staff || []).filter(s => s.role === "department_admin").map(s => s.user);
+    if (adminIds.length) await User.updateMany({ _id: { $in: adminIds } }, { $set: { institution: dept.institution, faculty: dept.faculty, department: dept._id } });
     res.json(dept);
   } catch (e) {
     res.status(400).json({ message: e.message });
