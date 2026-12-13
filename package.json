@@ -12,7 +12,8 @@
     "dev": "nodemon index.js",
     "migrate:faculty-department": "node fixCode.js",
     "setup:indexes": "node setup-mongo-indexes.js",
-    "migrate:posts": "node scripts/migratePosts.js"
+    "migrate:posts": "node scripts/migratePosts.js",
+    "migrate:department-portals": "node scripts/migrateDepartmentPortals.js"
   },
   "dependencies": {
     "@google/generative-ai": "^0.3.0",
