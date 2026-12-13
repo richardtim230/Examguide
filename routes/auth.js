@@ -91,41 +91,37 @@ router.post("/register", uploadMultiple, async (req, res) => {
     let departmentId = null;
     let institutionDoc = null;
 
-    if (faculty && faculty !== "") {
-      if (looksLikeObjectId(faculty)) {
-        const fac = await Faculty.findById(faculty);
-        if (!fac) return res.status(400).json({ message: "Faculty not found." });
-        facultyId = fac._id;
-      } else {
-        let fac = await Faculty.findOne({ name: faculty });
-        if (!fac) fac = await Faculty.create({ name: faculty });
-        facultyId = fac._id;
-      }
-    }
-
-    if (department && department !== "") {
-      if (looksLikeObjectId(department)) {
-        const dept = await Department.findById(department);
-        if (!dept) return res.status(400).json({ message: "Department not found." });
-        departmentId = dept._id;
-      } else {
-        let d = await Department.findOne({ name: department });
-        if (!d) d = await Department.create({ name: department, faculty: facultyId });
-        departmentId = d._id;
-      }
-    }
-
+    // Resolve the institution before faculty/department so academic records
+    // are always scoped to the correct university. Never create global names.
     if (institution && institution !== "") {
       if (looksLikeObjectId(institution)) {
         institutionDoc = await Institution.findById(institution);
         if (!institutionDoc) return res.status(400).json({ message: "Institution not found." });
       } else {
         const instName = String(institution).trim();
-        if (instName.length > 0) {
-          institutionDoc = await Institution.findOne({ name: { $regex: `^${instName}$`, $options: "i" } }).collation({ locale: "en", strength: 2 }).exec();
-          if (!institutionDoc) institutionDoc = await Institution.create({ name: instName, abbreviation: instName.toUpperCase() });
-        }
+        institutionDoc = await Institution.findOne({ name: { $regex: `^${instName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, $options: "i" } }).collation({ locale: "en", strength: 2 }).exec();
+        if (!institutionDoc) institutionDoc = await Institution.findOrCreateByName(instName);
       }
+    }
+
+    if ((faculty || department) && !institutionDoc) {
+      return res.status(400).json({ message: "Select your institution before selecting a faculty or department." });
+    }
+
+    if (faculty) {
+      const fac = looksLikeObjectId(faculty)
+        ? await Faculty.findOne({ _id: faculty, institution: institutionDoc._id })
+        : await Faculty.findOne({ name: String(faculty).trim(), institution: institutionDoc._id }).collation({ locale: "en", strength: 2 });
+      if (!fac) return res.status(400).json({ message: "Faculty not found for the selected institution." });
+      facultyId = fac._id;
+    }
+
+    if (department) {
+      const dept = looksLikeObjectId(department)
+        ? await Department.findOne({ _id: department, institution: institutionDoc._id, ...(facultyId ? { faculty: facultyId } : {}) })
+        : await Department.findOne({ name: String(department).trim(), institution: institutionDoc._id, ...(facultyId ? { faculty: facultyId } : {}) }).collation({ locale: "en", strength: 2 });
+      if (!dept) return res.status(400).json({ message: "Department not found for the selected institution and faculty." });
+      departmentId = dept._id;
     }
 
     let profilePicUrl = "";
@@ -451,13 +447,15 @@ router.post("/google", async (req, res) => {
 
 router.post("/login", async (req, res) => {
   try {
-    const { username, password } = req.body;
-    if (!username || !password) return res.status(400).json({ message: "Missing credentials" });
-    const user = await User.findOne({ username }).exec();
-    if (!user) return res.status(401).json({ message: "Invalid username or password" });
+    const { username, email, password } = req.body;
+    const identity = String(username || email || "").trim();
+    if (!identity || !password) return res.status(400).json({ message: "Missing credentials" });
+    const user = await User.findOne({ $or: [{ username: identity }, { email: identity.toLowerCase() }] }).exec();
+    if (!user) return res.status(401).json({ message: "Invalid username/email or password" });
     const pwOk = await user.comparePassword(password);
-    if (!pwOk) return res.status(401).json({ message: "Invalid username or password" });
-    const payload = { id: user._id, username: user.username, role: user.role };
+    if (!pwOk) return res.status(401).json({ message: "Invalid username/email or password" });
+    if (user.role === "department_admin" && (!user.active || user.status !== "active")) return res.status(403).json({ message: "Your departmental administrator account has not been activated. Use the setup link sent to your email." });
+    const payload = { id: user._id, username: user.username, role: user.role, institution: user.institution, faculty: user.faculty, department: user.department };
     const token = jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES });
     await User.findByIdAndUpdate(user._id, { lastLoginAt: new Date() }).exec();
     return res.json({

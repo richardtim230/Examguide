@@ -67,7 +67,8 @@ router.get("/resolve-host", async (req, res) => {
     if (!slug) return res.status(400).json({ success: false, message: `Use a department subdomain under ${BASE_DOMAIN}` });
     const department = await Department.findOne({ slug, ...publicDepartmentFilter })
       .populate("faculty", "name")
-      .select("name slug faculty subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses announcements published")
+      .populate("institution", "name abbreviation slug")
+      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses announcements published")
       .lean();
     if (!department) return res.status(404).json({ success: false, message: "No published department is configured for this subdomain" });
     department.domain = `${department.slug}.${BASE_DOMAIN}`;
@@ -107,8 +108,8 @@ router.get("/", async (req, res) => {
   try {
     const filter = { ...publicDepartmentFilter };
     if (req.query.faculty && mongoose.Types.ObjectId.isValid(String(req.query.faculty))) filter.faculty = req.query.faculty;
-    const departments = await Department.find(filter).populate("faculty", "name")
-      .select("name slug subtitle description logo backgroundImage accentColor faculty courses")
+    const departments = await Department.find(filter).populate("faculty", "name").populate("institution", "name abbreviation slug")
+      .select("name slug institution subtitle description logo backgroundImage accentColor faculty courses")
       .sort({ name: 1 }).lean();
     res.json({ success: true, departments: departments.map(item => ({ ...item, domain: `${item.slug}.${BASE_DOMAIN}`, url: `https://${item.slug}.${BASE_DOMAIN}` })) });
   } catch (error) { res.status(500).json({ success: false, message: "Unable to load department directory" }); }
@@ -119,7 +120,8 @@ router.get("/:slug", async (req, res) => {
   try {
     const department = await Department.findOne({ slug: slugify(req.params.slug), ...publicDepartmentFilter })
       .populate("faculty", "name")
-      .select("name slug faculty subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses announcements published")
+      .populate("institution", "name abbreviation slug")
+      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses announcements published")
       .lean();
     if (!department) return res.status(404).json({ success: false, message: "Department website not found" });
     department.domain = `${department.slug}.${BASE_DOMAIN}`;

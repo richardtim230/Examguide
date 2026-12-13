@@ -345,6 +345,30 @@ const NIGERIAN_INSTITUTION_NAMES = [
   "Federal College of Education (Technical), Potiskum",
   "Federal College of Education (Technical), Umunze"
 ];
+router.post("/institutions", authenticate, authorizeRole("admin", "superadmin"), async (req, res) => {
+  try {
+    const name = String(req.body.name || "").trim();
+    const abbreviation = String(req.body.abbreviation || "").trim().toUpperCase();
+    if (!name || !abbreviation) return res.status(400).json({ success: false, message: "Institution name and official abbreviation are required." });
+    const existing = await Institution.findOne({ name: { $regex: `^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, $options: "i" } }).collation({ locale: "en", strength: 2 });
+    if (existing) return res.status(409).json({ success: false, message: "This institution already exists.", institution: existing });
+    const institution = await Institution.create({ name, abbreviation, domain: String(req.body.domain || "").trim() });
+    res.status(201).json({ success: true, institution });
+  } catch (error) { res.status(error.code === 11000 ? 409 : 400).json({ success: false, message: error.message }); }
+});
+
+router.patch("/institutions/:id", authenticate, authorizeRole("admin", "superadmin"), async (req, res) => {
+  try {
+    const institution = await Institution.findById(req.params.id);
+    if (!institution) return res.status(404).json({ success: false, message: "Institution not found." });
+    if (req.body.name !== undefined) institution.name = String(req.body.name).trim();
+    if (req.body.abbreviation !== undefined) institution.abbreviation = String(req.body.abbreviation).trim().toUpperCase();
+    if (req.body.domain !== undefined) institution.domain = String(req.body.domain).trim();
+    await institution.save();
+    res.json({ success: true, institution });
+  } catch (error) { res.status(error.code === 11000 ? 409 : 400).json({ success: false, message: error.message }); }
+});
+
 router.get("/institutions", authenticate, async (req, res) => {
   try {
     const operations = NIGERIAN_INSTITUTION_NAMES.map(name => ({
@@ -1071,46 +1095,36 @@ router.patch('/:id', authenticate, async (req, res) => {
 router.post("/", authenticate, authorizeRole("admin", "superadmin"), async (req, res) => {
   try {
     const {
-      fullname, username, email, password,
+      fullname, username, email, password, institution,
       role = "student", faculty, department, profilePic, active = true
     } = req.body;
     if (!username || !email || !password || !fullname)
       return res.status(400).json({ message: "fullname, username, email, and password are required." });
     const allowedRoles = ["student", "admin", "superadmin", "uploader"];
     if (!allowedRoles.includes(role)) return res.status(400).json({ message: "Invalid role." });
+    let institutionDoc = null;
+    if (institution) institutionDoc = await Institution.findById(institution);
+    if ((faculty || department) && !institutionDoc) return res.status(400).json({ message: "A valid institution is required when assigning a faculty or department." });
     let facultyId = null;
     let departmentId = null;
-    if (faculty && faculty !== "") {
-      if (isObjectId(faculty)) {
-        const fac = await Faculty.findById(faculty);
-        if (!fac) return res.status(400).json({ message: "Faculty not found." });
-        facultyId = faculty;
-      } else {
-        let fac = await Faculty.findOne({ name: faculty });
-        if (!fac) fac = await Faculty.create({ name: faculty });
-        facultyId = fac._id;
-      }
+    if (faculty) {
+      const fac = await Faculty.findOne({ _id: faculty, institution: institutionDoc._id });
+      if (!fac) return res.status(400).json({ message: "Faculty does not belong to the selected institution." });
+      facultyId = fac._id;
     }
-    if (department && department !== "") {
-      if (isObjectId(department)) {
-        const dept = await Department.findById(department);
-        if (!dept) return res.status(400).json({ message: "Department not found." });
-        departmentId = department;
-      } else {
-        let dept = await Department.findOne({ name: department });
-        if (!dept) {
-          dept = await Department.create({ name: department, faculty: facultyId });
-        }
-        departmentId = dept._id;
-      }
+    if (department) {
+      const dept = await Department.findOne({ _id: department, institution: institutionDoc._id, ...(facultyId ? { faculty: facultyId } : {}) });
+      if (!dept) return res.status(400).json({ message: "Department does not belong to the selected institution and faculty." });
+      departmentId = dept._id;
     }
     const exists = await User.findOne({ $or: [{ username }, { email }] });
     if (exists) return res.status(400).json({ message: "Username or email already exists." });
     const hashed = await bcrypt.hash(password, 12);
     const user = new User({
       fullname, username, email, password: hashed, role,
-      faculty: facultyId || faculty,
-      department: departmentId || department,
+      faculty: facultyId,
+      department: departmentId,
+      institution: institutionDoc?._id,
       profilePic, active
     });
     await user.save();
@@ -1134,12 +1148,12 @@ router.put("/:id", authenticate, authorizeRole("admin", "blogger", "student", "p
       let facultyId = null;
       if (req.body.faculty === "") facultyId = null;
       else if (isObjectId(req.body.faculty)) {
-        const fac = await Faculty.findById(req.body.faculty);
-        if (!fac) return res.status(400).json({ message: "Faculty not found." });
+        const fac = await Faculty.findOne({ _id: req.body.faculty, institution: user.institution });
+        if (!fac) return res.status(400).json({ message: "Faculty not found for this user's institution." });
         facultyId = fac._id;
       } else {
-        let fac = await Faculty.findOne({ name: req.body.faculty });
-        if (!fac) fac = await Faculty.create({ name: req.body.faculty });
+        const fac = await Faculty.findOne({ name: String(req.body.faculty).trim(), institution: user.institution }).collation({ locale: "en", strength: 2 });
+        if (!fac) return res.status(400).json({ message: "Faculty not found for this user's institution." });
         facultyId = fac._id;
       }
       user.faculty = facultyId || req.body.faculty;
@@ -1148,14 +1162,12 @@ router.put("/:id", authenticate, authorizeRole("admin", "blogger", "student", "p
       let departmentId = null;
       if (req.body.department === "") departmentId = null;
       else if (isObjectId(req.body.department)) {
-        const dept = await Department.findById(req.body.department);
-        if (!dept) return res.status(400).json({ message: "Department not found." });
+        const dept = await Department.findOne({ _id: req.body.department, institution: user.institution, ...(user.faculty ? { faculty: user.faculty } : {}) });
+        if (!dept) return res.status(400).json({ message: "Department not found for this user's institution and faculty." });
         departmentId = dept._id;
       } else {
-        let dept = await Department.findOne({ name: req.body.department });
-        if (!dept) {
-          dept = await Department.create({ name: req.body.department, faculty: user.faculty });
-        }
+        const dept = await Department.findOne({ name: String(req.body.department).trim(), institution: user.institution, ...(user.faculty ? { faculty: user.faculty } : {}) }).collation({ locale: "en", strength: 2 });
+        if (!dept) return res.status(400).json({ message: "Department not found for this user's institution and faculty." });
         departmentId = dept._id;
       }
       user.department = departmentId || req.body.department;
