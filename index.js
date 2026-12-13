@@ -533,6 +533,12 @@ mongoose.connect(MONGODB_URI)
   .then(async () => {
     console.log("MongoDB connected");
     try {
+      const facultyIndexes = await Faculty.collection.indexes().catch(() => []);
+      const legacyUniqueName = facultyIndexes.find(index => index.name === "name_1" && index.unique);
+      if (legacyUniqueName) await Faculty.collection.dropIndex("name_1");
+      await Faculty.collection.createIndex({ institution: 1, name: 1 }, { unique: true, collation: { locale: "en", strength: 2 }, partialFilterExpression: { institution: { $type: "objectId" } }, name: "institution_1_name_1" });
+    } catch (facultyIndexError) { console.error("Faculty index migration warning:", facultyIndexError.message); }
+    try {
       await runDepartmentPortalMigrationOnce();
     } catch (migrationError) {
       // Do not prevent the API from starting; the migration can retry on the next restart.
@@ -543,88 +549,139 @@ mongoose.connect(MONGODB_URI)
 
 app.use("/api/users", usersRoutes);
 
-// ===== FACULTY ROUTES =====
+// ===== INSTITUTION-SCOPED FACULTY ROUTES =====
 app.get("/api/faculties", async (req, res) => {
-  const list = await Faculty.find().sort({ name: 1 });
-  res.json(list);
-});
-app.post("/api/faculties", async (req, res) => {
   try {
-    const faculty = await Faculty.create({ name: req.body.name });
-    res.status(201).json(faculty);
-  } catch (e) {
-    res.status(400).json({ message: e.message });
-  }
+    const filter = {};
+    if (req.query.institution) filter.institution = req.query.institution;
+    const list = await Faculty.find(filter).sort({ name: 1 }).populate("institution", "name abbreviation slug");
+    res.json(list);
+  } catch (e) { res.status(500).json({ message: "Unable to load faculties" }); }
 });
-app.put("/api/faculties/:id", async (req, res) => {
+app.post("/api/faculties", authenticate, authorizeRole("admin", "superadmin"), async (req, res) => {
+  try {
+    const name = String(req.body.name || "").trim();
+    const institutionId = req.body.institution;
+    if (!name || !institutionId) return res.status(400).json({ message: "Faculty name and institution are required." });
+    const institutionDoc = await Institution.findById(institutionId);
+    if (!institutionDoc) return res.status(400).json({ message: "Institution not found." });
+    const faculty = await Faculty.create({ name, institution: institutionDoc._id });
+    res.status(201).json(faculty);
+  } catch (e) { res.status(e.code === 11000 ? 409 : 400).json({ message: e.code === 11000 ? "This faculty already exists in the selected institution." : e.message }); }
+});
+app.put("/api/faculties/:id", authenticate, authorizeRole("admin", "superadmin"), async (req, res) => {
   try {
     const faculty = await Faculty.findById(req.params.id);
     if (!faculty) return res.status(404).json({ message: "Faculty not found" });
-    if (req.body.name !== undefined) faculty.name = req.body.name;
-    await faculty.save();
-    res.json(faculty);
-  } catch (e) {
-    res.status(400).json({ message: e.message });
-  }
+    if (req.body.name !== undefined) faculty.name = String(req.body.name).trim();
+    if (req.body.institution !== undefined) {
+      const inst = await Institution.findById(req.body.institution);
+      if (!inst) return res.status(400).json({ message: "Institution not found" });
+      faculty.institution = inst._id;
+    }
+    await faculty.save(); res.json(faculty);
+  } catch (e) { res.status(e.code === 11000 ? 409 : 400).json({ message: e.message }); }
 });
 
+// Department portal subdomains use a short department label + official school code.
+function departmentSlugPart(value) {
+  return String(value || "").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 38).replace(/-+$/g, "");
+}
+function institutionCode(institution) {
+  const explicit = String(institution?.abbreviation || "").trim();
+  if (explicit) return departmentSlugPart(explicit).replace(/-/g, "").slice(0, 12);
+  const initials = String(institution?.name || "").split(/\s+/).filter(Boolean).map(w => w[0]).join("").toLowerCase().replace(/[^a-z0-9]/g, "");
+  return initials.slice(0, 12) || "school";
+}
+async function uniqueDepartmentSlug(name, institution, excludeId = null) {
+  const base = `${departmentSlugPart(name) || "department"}-${institutionCode(institution)}`.slice(0, 63).replace(/-+$/g, "");
+  let candidate = base, suffix = 2;
+  while (await Department.exists({ slug: candidate, ...(excludeId ? { _id: { $ne: excludeId } } : {}) })) {
+    const tail = `-${suffix++}`; candidate = `${base.slice(0, 63 - tail.length)}${tail}`;
+  }
+  return candidate;
+}
 
-// CREATE Ad
-app.post("/api/ads", async (req, res) => {
+// Create department, link its school and faculty, and provision its first administrator.
+app.post("/api/departments", authenticate, authorizeRole("admin", "superadmin"), async (req, res) => {
+  let createdUser = null;
+  let createdDepartment = null;
   try {
-    const ad = await Ad.create(req.body);
-    res.status(201).json(ad);
+    const name = String(req.body.name || "").trim();
+    const institutionId = req.body.institution || req.body.institutionId;
+    const facultyId = req.body.faculty;
+    const adminName = String(req.body.adminName || req.body.administratorName || req.body.adminFullname || "").trim();
+    const adminEmail = String(req.body.adminEmail || req.body.administratorEmail || "").trim().toLowerCase();
+    if (!name || !institutionId || !facultyId || !adminName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail)) {
+      return res.status(400).json({ message: "Department name, institution, faculty, administrator name and valid administrator email are required." });
+    }
+    const [institutionDoc, facultyDoc] = await Promise.all([Institution.findById(institutionId), Faculty.findOne({ _id: facultyId, institution: institutionId })]);
+    if (!institutionDoc) return res.status(400).json({ message: "Institution not found." });
+    if (!facultyDoc) return res.status(400).json({ message: "The selected faculty does not belong to the selected institution." });
+    if (await Department.exists({ name, faculty: facultyId, institution: institutionId })) return res.status(409).json({ message: "This department already exists under the selected faculty and institution." });
+    if (await User.findOne({ email: adminEmail })) return res.status(409).json({ message: "An account with the administrator email already exists. Use a different email or assign the existing user through department staff management." });
+
+    const slug = await uniqueDepartmentSlug(name, institutionDoc);
+    createdDepartment = await Department.create({ name, slug, institution: institutionDoc._id, faculty: facultyDoc._id, subtitle: req.body.subtitle || "", backgroundImage: req.body.backgroundImage || "", courses: Array.isArray(req.body.courses) ? req.body.courses : [], contactEmail: adminEmail });
+
+    const baseUsername = (adminEmail.split("@")[0].toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 18) || "deptadmin");
+    let username = `${baseUsername}_${String(createdDepartment._id).slice(-5)}`;
+    while (await User.exists({ username })) username = `${baseUsername}_${crypto.randomBytes(3).toString("hex")}`;
+    const temporaryPassword = crypto.randomBytes(32).toString("hex");
+    const passwordHash = await bcrypt.hash(temporaryPassword, 12);
+    const setupToken = crypto.randomBytes(32).toString("hex");
+    const tokenHash = crypto.createHash("sha256").update(setupToken).digest("hex");
+    createdUser = await User.create({ fullname: adminName, username, email: adminEmail, password: passwordHash, role: "department_admin", userType: "staff", institution: institutionDoc._id, faculty: facultyDoc._id, department: createdDepartment._id, active: false, approved: false, status: "pending", emailVerified: true, resetPasswordToken: tokenHash, resetPasswordExpires: new Date(Date.now() + 48 * 60 * 60 * 1000) });
+    createdDepartment.staff.push({ user: createdUser._id, role: "department_admin" });
+    await createdDepartment.save();
+
+    const backendOrigin = String(process.env.BACKEND_PUBLIC_URL || process.env.API_BASE_URL || "https://examguide.onrender.com").replace(/\/$/, "");
+    const setupUrl = `${backendOrigin}/department-admin-setup?token=${encodeURIComponent(setupToken)}`;
+    const safe = value => String(value || "").replace(/[&<>\"']/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", "\"":"&quot;", "'":"&#39;" }[ch]));
+    try {
+      await sendEmail({ to: adminEmail, subject: `Your ${name} departmental administrator account`, html: `<div style="font-family:Arial,sans-serif;max-width:620px;margin:auto;padding:32px;color:#172033"><h2>Welcome to ExamCompass</h2><p>Hello ${safe(adminName)},</p><p>An administrator account has been created for you for <strong>${safe(name)}</strong>, ${safe(institutionDoc.name)}.</p><p><strong>Username:</strong> ${safe(username)}<br><strong>Department:</strong> ${safe(name)}<br><strong>Faculty:</strong> ${safe(facultyDoc.name)}<br><strong>Institution:</strong> ${safe(institutionDoc.name)}</p><p>Use the secure button below to set your password and activate your account. This link expires in 48 hours and can only be used once.</p><p style="margin:28px 0"><a href="${setupUrl}" style="background:#174a83;color:#fff;padding:14px 22px;border-radius:8px;text-decoration:none;font-weight:bold">Set password and activate account</a></p><p>If the button does not open, copy this link:<br>${safe(setupUrl)}</p><p>Regards,<br>ExamCompass Team</p></div>`, text: `Hello ${adminName}, an administrator account has been created for ${name}, ${institutionDoc.name}. Username: ${username}. Set your password and activate your account using this one-time link (expires in 48 hours): ${setupUrl}` });
+    } catch (mailError) {
+      await Department.updateOne({ _id: createdDepartment._id }, { $pull: { staff: { user: createdUser._id } } });
+      await User.deleteOne({ _id: createdUser._id });
+      await Department.deleteOne({ _id: createdDepartment._id });
+      return res.status(503).json({ message: "Department was not created because the administrator setup email could not be sent. Check RESEND_API_KEY and RESEND_FROM_EMAIL, then try again.", emailError: mailError.message });
+    }
+    return res.status(201).json({ success: true, message: "Department created and administrator invitation emailed.", department: createdDepartment, administrator: { fullname: adminName, email: adminEmail, username, role: "department_admin" }, setupEmailSent: true });
   } catch (e) {
-    res.status(400).json({ error: e.message });
+    if (createdUser?._id) await User.deleteOne({ _id: createdUser._id }).catch(() => {});
+    if (createdDepartment?._id) await Department.deleteOne({ _id: createdDepartment._id }).catch(() => {});
+    return res.status(e.code === 11000 ? 409 : 400).json({ message: e.code === 11000 ? "A matching department, faculty or username already exists." : e.message });
   }
 });
 
-// READ all Ads
-app.get("/api/ads", async (req, res) => {
-  const ads = await Ad.find().sort({ createdAt: -1 });
-  res.json(ads);
+// Hosted password-setup form for the emailed one-time administrator invitation.
+app.get("/department-admin-setup", (req, res) => {
+  const token = String(req.query.token || "");
+  if (!token) return res.status(400).send("Invalid setup link.");
+  res.type("html").send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Activate department account</title><style>body{font-family:Arial,sans-serif;background:#f3f6fa;display:grid;place-items:center;min-height:100vh;margin:0}.card{background:#fff;padding:32px;border-radius:14px;max-width:420px;width:calc(100% - 40px);box-shadow:0 12px 40px #102a4320}input,button{box-sizing:border-box;width:100%;padding:13px;margin:9px 0;border:1px solid #ccd5e0;border-radius:8px}button{background:#174a83;color:white;font-weight:bold;cursor:pointer}#message{line-height:1.5}</style></head><body><form class="card" id="form"><h2>Activate your department account</h2><p>Choose a secure password to activate your ExamCompass departmental administrator account.</p><input id="password" type="password" minlength="10" placeholder="New password (at least 10 characters)" required><input id="confirm" type="password" minlength="10" placeholder="Confirm password" required><button>Activate account</button><p id="message"></p></form><script>const token=${JSON.stringify(token)};document.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const password=document.getElementById('password').value;const confirm=document.getElementById('confirm').value;const m=document.getElementById('message');if(password!==confirm){m.textContent='Passwords do not match.';return}m.textContent='Activating…';try{const r=await fetch('/api/department-admin/activate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,password})});const d=await r.json();m.textContent=d.message|| (r.ok?'Account activated.':'Unable to activate account.');if(r.ok){document.getElementById('form').innerHTML='<h2>Account activated</h2><p>Your password has been set. You can now sign in to ExamCompass.</p>'}}catch(_){m.textContent='Network error. Please try again.'}});</script></body></html>`);
 });
-
-// READ one Ad by ID
-app.get("/api/ads/:id", async (req, res) => {
-  const ad = await Ad.findById(req.params.id);
-  if (!ad) return res.status(404).json({ error: "Ad not found" });
-  res.json(ad);
-});
-
-// UPDATE Ad
-app.put("/api/ads/:id", async (req, res) => {
+app.post("/api/department-admin/activate", async (req, res) => {
   try {
-    const ad = await Ad.findByIdAndUpdate(req.params.id, req.body, { new: true });
-    if (!ad) return res.status(404).json({ error: "Ad not found" });
-    res.json(ad);
-  } catch (e) {
-    res.status(400).json({ error: e.message });
-  }
+    const token = String(req.body.token || ""); const password = String(req.body.password || "");
+    if (!token || password.length < 10) return res.status(400).json({ message: "A valid invitation token and password of at least 10 characters are required." });
+    const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+    const user = await User.findOne({ role: "department_admin", resetPasswordToken: tokenHash, resetPasswordExpires: { $gt: new Date() } });
+    if (!user) return res.status(400).json({ message: "This invitation link is invalid, expired or already used. Ask your institution administrator to send a new invitation." });
+    user.password = await bcrypt.hash(password, 12); user.resetPasswordToken = undefined; user.resetPasswordExpires = undefined; user.active = true; user.approved = true; user.status = "active";
+    await user.save();
+    res.json({ success: true, message: "Your account is active. You can now sign in using your administrator email and new password." });
+  } catch (e) { res.status(500).json({ message: "Unable to activate account. Please try again." }); }
 });
 
-// DELETE Ad
-app.delete("/api/ads/:id", async (req, res) => {
-  const ad = await Ad.findByIdAndDelete(req.params.id);
-  if (!ad) return res.status(404).json({ error: "Ad not found" });
-  res.json({ success: true });
-});
-
-// GET random ad (for frontend)
-app.get("/api/random-ad", async (req, res) => {
-  const count = await Ad.countDocuments();
-  if (count === 0) return res.status(404).json({ error: "No ads in database" });
-  const random = Math.floor(Math.random() * count);
-  const ad = await Ad.findOne().skip(random);
-  res.json(ad);
-});
-// Get all departments (optionally filter by faculty)
+// Get departments, optionally scoped to one institution and/or faculty.
 app.get("/api/departments", async (req, res) => {
-  const { faculty } = req.query;
-  let query = {};
-  if (faculty) query.faculty = faculty;
-  const list = await Department.find(query).sort({ name: 1 });
-  res.json(list);
+  try {
+    const filter = {};
+    if (req.query.institution) filter.institution = req.query.institution;
+    if (req.query.faculty) filter.faculty = req.query.faculty;
+    const departments = await Department.find(filter).populate("faculty", "name").populate("institution", "name abbreviation slug").sort({ name: 1 });
+    res.json(departments);
+  } catch (e) { res.status(500).json({ message: "Unable to load departments" }); }
 });
 
 // Get department by ID
@@ -633,22 +690,6 @@ app.get("/api/departments/:id", async (req, res) => {
     const dept = await Department.findById(req.params.id);
     if (!dept) return res.status(404).json({ message: "Department not found" });
     res.json(dept);
-  } catch (e) {
-    res.status(400).json({ message: e.message });
-  }
-});
-
-// Create department
-app.post("/api/departments", authenticate, authorizeRole("admin", "superadmin"), async (req, res) => {
-  try {
-    const dept = await Department.create({
-      name: req.body.name,
-      faculty: req.body.faculty,
-      subtitle: req.body.subtitle || "",
-      backgroundImage: req.body.backgroundImage || "",
-      courses: req.body.courses || []
-    });
-    res.status(201).json(dept);
   } catch (e) {
     res.status(400).json({ message: e.message });
   }
@@ -1268,65 +1309,38 @@ app.get('/api/proxy', async (req, res) => {
       }
     }
 
-    // --- PATCH: Auto-create faculty/department if string name given ---
-    function looksLikeObjectId(v) {
-      return typeof v === 'string' && /^[0-9a-fA-F]{24}$/.test(v);
-    }
-    let facultyId = null;
-    let departmentId = null;
-
-    if (faculty && faculty !== "") {
-      if (looksLikeObjectId(faculty)) {
-        const fac = await Faculty.findById(faculty);
-        if (!fac) return res.status(400).json({ message: "Faculty not found." });
-        facultyId = faculty;
-      } else {
-        let fac = await Faculty.findOne({ name: faculty });
-        if (!fac) fac = await Faculty.create({ name: faculty });
-        facultyId = fac._id;
-      }
-    }
-    if (department && department !== "") {
-      if (looksLikeObjectId(department)) {
-        const dept = await Department.findById(department);
-        if (!dept) return res.status(400).json({ message: "Department not found." });
-        departmentId = department;
-      } else {
-        let dept = await Department.findOne({ name: department });
-        if (!dept) {
-          dept = await Department.create({ name: department, faculty: facultyId });
-        }
-        departmentId = dept._id;
-      }
-    }
-
-    // --- NEW: Resolve / create Institution if provided (accepts name or ObjectId) ---
+    // Resolve institution first, then require faculty and department records
+    // to belong to that exact institution. Student registration must not
+    // silently create globally shared academic records.
+    function looksLikeObjectId(v) { return typeof v === 'string' && /^[0-9a-fA-F]{24}$/.test(v); }
     let institutionDoc = null;
     if (institution && institution !== "") {
       if (looksLikeObjectId(institution)) {
         institutionDoc = await Institution.findById(institution);
-        if (!institutionDoc) {
-          return res.status(400).json({ message: "Institution not found." });
-        }
-      } else if (typeof institution === "string") {
-        const instName = institution.trim();
-        if (instName.length > 0) {
-          // Prefer a static helper if available
-          if (typeof Institution.findOrCreateByName === "function") {
-            institutionDoc = await Institution.findOrCreateByName(instName);
-          } else {
-            // Fallback: case-insensitive find or create
-            institutionDoc = await Institution.findOne({ name: { $regex: `^${instName}$`, $options: "i" } }).collation({ locale: "en", strength: 2 }).exec();
-            if (!institutionDoc) {
-              institutionDoc = await Institution.create({ name: instName, abbreviation: instName.toUpperCase() });
-            }
-          }
-        }
+        if (!institutionDoc) return res.status(400).json({ message: "Institution not found." });
+      } else {
+        const instName = String(institution).trim();
+        institutionDoc = await Institution.findOne({ name: { $regex: `^${instName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, $options: "i" } }).collation({ locale: "en", strength: 2 }).exec();
+        if (!institutionDoc) institutionDoc = await Institution.findOrCreateByName(instName);
       }
-    } else {
-      // If frontend didn't provide institution, you may want to set a default here (optional).
-      // For now, we don't force a default; comment/uncomment below to assign a default automatically:
-      // institutionDoc = await Institution.findOne({ isDefault: true }) || null;
+    }
+    if ((faculty || department) && !institutionDoc) return res.status(400).json({ message: "Select your institution before selecting a faculty or department." });
+
+    let facultyId = null;
+    let departmentId = null;
+    if (faculty) {
+      const facultyDoc = looksLikeObjectId(faculty)
+        ? await Faculty.findOne({ _id: faculty, institution: institutionDoc._id })
+        : await Faculty.findOne({ name: String(faculty).trim(), institution: institutionDoc._id }).collation({ locale: "en", strength: 2 });
+      if (!facultyDoc) return res.status(400).json({ message: "Faculty not found for the selected institution." });
+      facultyId = facultyDoc._id;
+    }
+    if (department) {
+      const departmentDoc = looksLikeObjectId(department)
+        ? await Department.findOne({ _id: department, institution: institutionDoc._id, ...(facultyId ? { faculty: facultyId } : {}) })
+        : await Department.findOne({ name: String(department).trim(), institution: institutionDoc._id, ...(facultyId ? { faculty: facultyId } : {}) }).collation({ locale: "en", strength: 2 });
+      if (!departmentDoc) return res.status(400).json({ message: "Department not found for the selected institution and faculty." });
+      departmentId = departmentDoc._id;
     }
 
     // --- EMAIL VERIFICATION LOGIC ---
@@ -1522,20 +1536,17 @@ app.post('/api/auth/google', async (req, res) => {
         return res.status(400).json({ success: false, code: 'GOOGLE_PROFILE_REQUIRED', message: 'Complete your Faculty, Department, Level and Phone Number to finish Google registration.' });
       }
 
-      const facultyDoc = await Faculty.findById(faculty);
-      if (!facultyDoc) return res.status(400).json({ success: false, message: 'Please select a valid faculty.' });
-      const departmentDoc = await Department.findById(department);
-      if (!departmentDoc) return res.status(400).json({ success: false, message: 'Please select a valid department.' });
-
       let institutionDoc = null;
       if (institution) {
-        if (/^[0-9a-fA-F]{24}$/.test(String(institution))) {
-          institutionDoc = await Institution.findById(institution);
-        } else {
-          const institutionName = String(institution).trim();
-          institutionDoc = await Institution.findOne({ name: institutionName }).collation({ locale: 'en', strength: 2 }).exec();
-        }
+        if (/^[0-9a-fA-F]{24}$/.test(String(institution))) institutionDoc = await Institution.findById(institution);
+        else institutionDoc = await Institution.findOne({ name: String(institution).trim() }).collation({ locale: 'en', strength: 2 }).exec();
       }
+      const facultyDoc = await Faculty.findById(faculty);
+      if (!facultyDoc) return res.status(400).json({ success: false, message: 'Please select a valid faculty.' });
+      if (!institutionDoc && facultyDoc.institution) institutionDoc = await Institution.findById(facultyDoc.institution);
+      if (!institutionDoc || String(facultyDoc.institution || '') !== String(institutionDoc._id)) return res.status(400).json({ success: false, message: 'The selected faculty does not belong to the selected institution.' });
+      const departmentDoc = await Department.findOne({ _id: department, faculty: facultyDoc._id, institution: institutionDoc._id });
+      if (!departmentDoc) return res.status(400).json({ success: false, message: 'The selected department does not belong to the selected faculty and institution.' });
 
       const allowedUserTypes = ['student', 'post_utme', 'alumni', 'staff', 'guest'];
       const finalUserType = allowedUserTypes.includes(userType) ? userType : 'student';
