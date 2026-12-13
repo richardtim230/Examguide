@@ -12,7 +12,7 @@ function escapeRegex(text = "") {
 
 router.get("/public", async (req, res) => {
   try {
-    const { page = 1, limit = 20, q, level, faculty, department, visibility, sort } = req.query;
+    const { page = 1, limit = 20, q, level, faculty, department, departmentId, visibility, sort } = req.query;
     const pg = Math.max(1, parseInt(page, 10) || 1);
     const lim = Math.max(1, Math.min(1000, parseInt(limit, 10) || 20));
     const filter = { published: true };
@@ -20,7 +20,8 @@ router.get("/public", async (req, res) => {
     if (visibility) filter.visibility = visibility;
     if (level) filter.level = level;
     if (faculty) filter.faculty = faculty;
-    if (department) filter.department = department;
+    if (departmentId && mongoose.Types.ObjectId.isValid(String(departmentId))) filter.departmentId = departmentId;
+    else if (department) filter.department = department;
 
     if (q && q.trim()) {
       const escaped = escapeRegex(q.trim());
@@ -54,7 +55,7 @@ router.get("/public", async (req, res) => {
 
 router.get("/", async (req, res) => {
   try {
-    const { page = 1, limit = 20, q, level, faculty, department, published, visibility, sort } = req.query;
+    const { page = 1, limit = 20, q, level, faculty, department, departmentId, published, visibility, sort } = req.query;
     const pg = Math.max(1, parseInt(page, 10) || 1);
     const lim = Math.max(1, Math.min(1000, parseInt(limit, 10) || 20));
     const filter = {};
@@ -65,7 +66,8 @@ router.get("/", async (req, res) => {
     if (visibility) filter.visibility = visibility;
     if (level) filter.level = level;
     if (faculty) filter.faculty = faculty;
-    if (department) filter.department = department;
+    if (departmentId && mongoose.Types.ObjectId.isValid(String(departmentId))) filter.departmentId = departmentId;
+    else if (department) filter.department = department;
 
     if (q && q.trim()) {
       const escaped = escapeRegex(q.trim());
@@ -100,10 +102,18 @@ router.get("/", async (req, res) => {
 router.post("/", authenticate, async (req, res) => {
   try {
     const allowed = ["admin", "publisher", "superadmin"];
-    if (!allowed.includes(req.user.role)) return res.status(403).json({ message: "Forbidden" });
-
     const payload = { ...req.body };
-    payload.createdBy = req.user.id;
+    if (payload.departmentId) {
+      if (!mongoose.Types.ObjectId.isValid(String(payload.departmentId))) return res.status(400).json({ message: "Invalid departmentId" });
+      const Department = (await import("../models/Department.js")).default;
+      const department = await Department.findById(payload.departmentId).select("staff");
+      if (!department) return res.status(404).json({ message: "Department not found" });
+      const userId = String(req.user._id || req.user.id || "");
+      const staff = department.staff.find(item => String(item.user) === userId);
+      if (!allowed.includes(req.user.role) && !staff) return res.status(403).json({ message: "You are not assigned to this department" });
+      if (staff && !["department_admin", "lecturer", "editor"].includes(staff.role)) return res.status(403).json({ message: "Insufficient department permissions" });
+    } else if (!allowed.includes(req.user.role)) return res.status(403).json({ message: "Forbidden" });
+    payload.createdBy = req.user._id || req.user.id;
 
     const course = await Course.create(payload);
     res.status(201).json(course);

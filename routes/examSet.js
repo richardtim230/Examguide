@@ -1,9 +1,11 @@
 // ============ routes/examSet.js ============
 
 import express from "express";
+import mongoose from "mongoose";
 import ExamSet from "../models/ExamSet.js";
 import CbtQuestion from "../models/CbtQuestion.js";
 import ExamReport from "../models/ExamReport.js";
+import Department from "../models/Department.js";
 import { authenticate } from "../middleware/authenticate.js";
 import { sendNotificationToAllUsers } from "../services/notificationService.js";
 
@@ -24,7 +26,8 @@ router.post("/", authenticate, async (req, res) => {
       examCategory,
       institutionName = "",
       studyLevel = "",
-      academicLevel = ""
+      academicLevel = "",
+      departmentId = null
     } = req.body;
     let { tags } = req.body;
 
@@ -121,6 +124,18 @@ router.post("/", authenticate, async (req, res) => {
       });
     }
 
+    if (departmentId) {
+      if (!mongoose.Types.ObjectId.isValid(String(departmentId))) {
+        return res.status(400).json({ error: "Invalid departmentId" });
+      }
+      const department = await Department.findById(departmentId).select("staff");
+      if (!department) return res.status(404).json({ error: "Department not found" });
+      const userId = String(req.user?._id || req.user?.id || "");
+      const isGlobalAdmin = ["admin", "superadmin"].includes(String(req.user?.role || "").toLowerCase());
+      const staff = department.staff.find(item => String(item.user) === userId);
+      if (!isGlobalAdmin && !staff) return res.status(403).json({ error: "You are not assigned to this department" });
+    }
+
     const createdBy = req.user?._id || req.user?.id;
 
     if (!createdBy) {
@@ -140,6 +155,7 @@ router.post("/", authenticate, async (req, res) => {
       studyLevel: normalizedStudyLevel,
       academicLevel: normalizedAcademicLevel,
       examType: examType || "cbt",
+      departmentId: departmentId || null,
       createdBy
     });
 
