@@ -390,7 +390,6 @@ const devOrigins = [
   "https://new-sch-app-je3v.vercel.app",
   "https://registrar.examguard.com.ng",
   "https://newschapp.vercel.app",
-  "https://examguide.onrender.com",
   "https://oau.examguard.com.ng",
   "https://examguard.goldlincschools.com.ng"
 ];
@@ -634,17 +633,21 @@ app.post("/api/departments", authenticate, authorizeRole("admin", "superadmin"),
     const facultyId = req.body.faculty;
     const adminName = String(req.body.adminName || req.body.administratorName || req.body.adminFullname || "").trim();
     const adminEmail = String(req.body.adminEmail || req.body.administratorEmail || "").trim().toLowerCase();
-    if (!name || !institutionId || !facultyId || !adminName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail)) {
-      return res.status(400).json({ message: "Department name, institution, faculty, administrator name and valid administrator email are required." });
+    if (!name || !institutionId || !facultyId) {
+      return res.status(400).json({ message: "Department name, institution and faculty are required." });
+    }
+    if ((adminName && !adminEmail) || (!adminName && adminEmail) || (adminEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail))) {
+      return res.status(400).json({ message: "To create a new administrator account, provide both a full name and a valid email address. You may leave both blank to link an existing user later." });
     }
     const [institutionDoc, facultyDoc] = await Promise.all([Institution.findById(institutionId), Faculty.findOne({ _id: facultyId, institution: institutionId })]);
     if (!institutionDoc) return res.status(400).json({ message: "Institution not found." });
     if (!facultyDoc) return res.status(400).json({ message: "The selected faculty does not belong to the selected institution." });
     if (await Department.exists({ name, faculty: facultyId, institution: institutionId })) return res.status(409).json({ message: "This department already exists under the selected faculty and institution." });
-    if (await User.findOne({ email: adminEmail })) return res.status(409).json({ message: "An account with the administrator email already exists. Use a different email or assign the existing user through department staff management." });
+    if (adminEmail && await User.findOne({ email: adminEmail })) return res.status(409).json({ message: "An account with the administrator email already exists. Choose the existing-user option and link that account instead." });
 
     const slug = await uniqueDepartmentSlug(name, institutionDoc);
-    createdDepartment = await Department.create({ name, slug, institution: institutionDoc._id, faculty: facultyDoc._id, subtitle: req.body.subtitle || "", backgroundImage: req.body.backgroundImage || "", courses: Array.isArray(req.body.courses) ? req.body.courses : [], contactEmail: adminEmail });
+    createdDepartment = await Department.create({ name, slug, institution: institutionDoc._id, faculty: facultyDoc._id, subtitle: req.body.subtitle || "", backgroundImage: req.body.backgroundImage || "", courses: Array.isArray(req.body.courses) ? req.body.courses : [], contactEmail: adminEmail || "" });
+    if (!adminName && !adminEmail) return res.status(201).json({ success: true, message: "Department created. Link an existing ExamCompass user as its administrator.", department: createdDepartment, administrator: null, setupEmailSent: false });
 
     const baseUsername = (adminEmail.split("@")[0].toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 18) || "deptadmin");
     let username = `${baseUsername}_${String(createdDepartment._id).slice(-5)}`;
@@ -653,15 +656,16 @@ app.post("/api/departments", authenticate, authorizeRole("admin", "superadmin"),
     const passwordHash = await bcrypt.hash(temporaryPassword, 12);
     const setupToken = crypto.randomBytes(32).toString("hex");
     const tokenHash = crypto.createHash("sha256").update(setupToken).digest("hex");
-    createdUser = await User.create({ fullname: adminName, username, email: adminEmail, password: passwordHash, role: "department_admin", userType: "staff", institution: institutionDoc._id, faculty: facultyDoc._id, department: createdDepartment._id, active: false, approved: false, status: "pending", emailVerified: true, resetPasswordToken: tokenHash, resetPasswordExpires: new Date(Date.now() + 48 * 60 * 60 * 1000) });
+    createdUser = await User.create({ fullname: adminName, username, email: adminEmail, password: passwordHash, role: "department_admin", userType: "staff", institution: institutionDoc._id, faculty: facultyDoc._id, department: createdDepartment._id, active: false, approved: false, status: "pending", emailVerified: false, resetPasswordToken: tokenHash, resetPasswordExpires: new Date(Date.now() + 48 * 60 * 60 * 1000) });
     createdDepartment.staff.push({ user: createdUser._id, role: "department_admin" });
     await createdDepartment.save();
 
-    const backendOrigin = String(process.env.BACKEND_PUBLIC_URL || process.env.API_BASE_URL || "https://examguide.onrender.com").replace(/\/$/, "");
-    const setupUrl = `${backendOrigin}/department-admin-setup?token=${encodeURIComponent(setupToken)}`;
+    const setupUrl = `https://${slug}.examguard.com.ng/department-admin-setup?token=${encodeURIComponent(setupToken)}`;
     const safe = value => String(value || "").replace(/[&<>\"']/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", "\"":"&quot;", "'":"&#39;" }[ch]));
+    const brandLogo = "https://oau.examguard.com.ng/logo.png";
+    const emailShell = (content) => `<div style="margin:0;background:#f2f5f9;padding:32px 12px;font-family:Arial,sans-serif;color:#1b2d42"><div style="max-width:620px;margin:auto;background:#fff;border:1px solid #e4eaf1;border-radius:16px;overflow:hidden"><div style="background:#102b4e;padding:25px 30px;text-align:center"><img src="${brandLogo}" alt="ExamCompass" style="max-width:150px;max-height:54px;object-fit:contain"><div style="color:#dce8f5;font-size:11px;letter-spacing:2px;margin-top:10px">ACADEMIC PORTAL</div></div><div style="padding:32px 30px">${content}</div><div style="padding:18px 30px;background:#f7f9fc;color:#718096;font-size:11px;text-align:center">ExamCompass Africa · Supporting teaching, learning and academic communities</div></div></div>`;
     try {
-      await sendEmail({ to: adminEmail, subject: `Your ${name} departmental administrator account`, html: `<div style="font-family:Arial,sans-serif;max-width:620px;margin:auto;padding:32px;color:#172033"><h2>Welcome to ExamCompass</h2><p>Hello ${safe(adminName)},</p><p>An administrator account has been created for you for <strong>${safe(name)}</strong>, ${safe(institutionDoc.name)}.</p><p><strong>Username:</strong> ${safe(username)}<br><strong>Department:</strong> ${safe(name)}<br><strong>Faculty:</strong> ${safe(facultyDoc.name)}<br><strong>Institution:</strong> ${safe(institutionDoc.name)}</p><p>Use the secure button below to set your password and activate your account. This link expires in 48 hours and can only be used once.</p><p style="margin:28px 0"><a href="${setupUrl}" style="background:#174a83;color:#fff;padding:14px 22px;border-radius:8px;text-decoration:none;font-weight:bold">Set password and activate account</a></p><p>If the button does not open, copy this link:<br>${safe(setupUrl)}</p><p>Regards,<br>ExamCompass Team</p></div>`, text: `Hello ${adminName}, an administrator account has been created for ${name}, ${institutionDoc.name}. Username: ${username}. Set your password and activate your account using this one-time link (expires in 48 hours): ${setupUrl}` });
+      await sendEmail({ to: adminEmail, subject: `Action required: activate your ${name} administrator account`, html: emailShell(`<h2 style="color:#102b4e;margin:0 0 14px">Your department portal is ready</h2><p>Hello ${safe(adminName)},</p><p>An ExamCompass department administrator account has been prepared for you. You have been nominated to help manage the <strong>${safe(name)}</strong> portal at <strong>${safe(institutionDoc.name)}</strong>.</p><div style="background:#f3f7fb;border-radius:10px;padding:16px 18px;line-height:1.8;font-size:13px"><b>Username:</b> ${safe(username)}<br><b>Department:</b> ${safe(name)}<br><b>Faculty:</b> ${safe(facultyDoc.name)}<br><b>Institution:</b> ${safe(institutionDoc.name)}</div><p>To get started, set a secure password using the button below. This private link expires in 48 hours and can only be used once.</p><p style="text-align:center;margin:28px 0"><a href="${setupUrl}" style="display:inline-block;background:#245b91;color:#fff;padding:14px 24px;border-radius:8px;text-decoration:none;font-weight:bold">Verify and set password</a></p><p style="font-size:12px;color:#66788a">If the button does not open, copy this address into your browser:<br><a href="${setupUrl}">${safe(setupUrl)}</a></p><p>We look forward to welcoming you to the ExamCompass academic community.</p><p>Regards,<br><strong>ExamCompass Team</strong></p>`), text: `Hello ${adminName}, your ${name} department administrator account at ${institutionDoc.name} is ready. Username: ${username}. Open this department portal link to verify and set your password (expires in 48 hours): ${setupUrl}` });
     } catch (mailError) {
       await Department.updateOne({ _id: createdDepartment._id }, { $pull: { staff: { user: createdUser._id } } });
       await User.deleteOne({ _id: createdUser._id });
@@ -689,10 +693,86 @@ app.post("/api/department-admin/activate", async (req, res) => {
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
     const user = await User.findOne({ role: "department_admin", resetPasswordToken: tokenHash, resetPasswordExpires: { $gt: new Date() } });
     if (!user) return res.status(400).json({ message: "This invitation link is invalid, expired or already used. Ask your institution administrator to send a new invitation." });
-    user.password = await bcrypt.hash(password, 12); user.resetPasswordToken = undefined; user.resetPasswordExpires = undefined; user.active = true; user.approved = true; user.status = "active";
+    const department = await Department.findById(user.department).populate("institution", "name").populate("faculty", "name");
+    if (!department) return res.status(400).json({ message: "The department linked to this invitation could not be found." });
+    if (req.body.departmentSlug && String(req.body.departmentSlug).toLowerCase() !== String(department.slug).toLowerCase()) return res.status(403).json({ message: "This invitation belongs to a different department portal." });
+    user.password = await bcrypt.hash(password, 12); user.resetPasswordToken = undefined; user.resetPasswordExpires = undefined; user.active = true; user.approved = true; user.status = "active"; user.emailVerified = true;
     await user.save();
-    res.json({ success: true, message: "Your account is active. You can now sign in using your administrator email and new password." });
+    const portalUrl = `https://${department.slug}.examguard.com.ng`;
+    const safe = value => String(value || "").replace(/[&<>\"']/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", "\"":"&quot;", "'":"&#39;" }[ch]));
+    const logo = "https://oau.examguard.com.ng/logo.png";
+    const welcomeHtml = `<div style="margin:0;background:#f2f5f9;padding:32px 12px;font-family:Arial,sans-serif;color:#1b2d42"><div style="max-width:620px;margin:auto;background:#fff;border:1px solid #e4eaf1;border-radius:16px;overflow:hidden"><div style="background:#102b4e;padding:25px 30px;text-align:center"><img src="${logo}" alt="ExamCompass" style="max-width:150px;max-height:54px;object-fit:contain"><div style="color:#dce8f5;font-size:11px;letter-spacing:2px;margin-top:10px">DEPARTMENT ADMINISTRATOR</div></div><div style="padding:32px 30px"><h2 style="color:#102b4e;margin:0 0 14px">Welcome aboard, ${safe(user.fullname || user.username)}!</h2><p>Your email has been verified and your department administrator account is now active. We are delighted to welcome you to the ExamCompass academic community.</p><div style="background:#f3f7fb;border-radius:10px;padding:16px 18px;line-height:1.8;font-size:13px"><b>Department:</b> ${safe(department.name)}<br><b>Faculty:</b> ${safe(department.faculty?.name)}<br><b>Institution:</b> ${safe(department.institution?.name)}<br><b>Username:</b> ${safe(user.username)}</div><h3 style="color:#102b4e;font-size:15px;margin:24px 0 10px">A few steps to get started</h3><ol style="padding-left:20px;line-height:1.8;font-size:13px"><li>Visit your department portal using the button below.</li><li>Sign in with your existing/new account email or username and the password you just created.</li><li>Review your department information and familiarise yourself with the available management tools.</li><li>Keep your login details private and contact your central administrator if you need help.</li></ol><p style="text-align:center;margin:26px 0"><a href="${portalUrl}" style="display:inline-block;background:#245b91;color:#fff;padding:14px 24px;border-radius:8px;text-decoration:none;font-weight:bold">Open my department portal</a></p><p>Thank you for helping your department build a more connected academic community.</p><p>Warm regards,<br><strong>ExamCompass Team</strong></p></div><div style="padding:18px 30px;background:#f7f9fc;color:#718096;font-size:11px;text-align:center">ExamCompass Africa · Supporting teaching, learning and academic communities</div></div></div>`;
+    let welcomeEmailSent = true;
+    try { await sendEmail({ to: user.email, subject: `Welcome to ${department.name} on ExamCompass`, html: welcomeHtml, text: `Welcome ${user.fullname || user.username}. Your ${department.name} department administrator account is active. Visit ${portalUrl}, sign in with your username/email and the password you just created, review your department tools, and keep your login details private.` }); }
+    catch (mailError) { welcomeEmailSent = false; console.error("Department admin welcome email failed:", mailError.message); }
+    res.json({ success: true, message: welcomeEmailSent ? "Your account is verified and active. A welcome email with your department portal details has been sent." : "Your account is active, but we could not deliver the welcome email. Please contact your central administrator for the portal address." });
   } catch (e) { res.status(500).json({ message: "Unable to activate account. Please try again." }); }
+});
+
+// Search existing accounts so an administrator can nominate a current ExamCompass user.
+app.get("/api/department-admin/user-search", authenticate, authorizeRole("admin", "superadmin"), async (req, res) => {
+  try {
+    const q = String(req.query.q || "").trim();
+    if (q.length < 2) return res.json([]);
+    const safeQ = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const clauses = [ { username: { $regex: safeQ, $options: "i" } }, { email: { $regex: safeQ, $options: "i" } } ];
+    if (/^[a-f0-9]{24}$/i.test(q)) clauses.push({ _id: q });
+    const users = await User.find({ $or: clauses, role: { $nin: ["admin", "superadmin", "department_admin"] } }).select("_id fullname username email role userType institution department active status").limit(15).lean();
+    res.json(users);
+  } catch (e) { res.status(500).json({ message: "Unable to search user accounts." }); }
+});
+
+// Send a verification invitation to an existing account; do not change its role until verified.
+app.post("/api/departments/:id/admin-invitations", authenticate, authorizeRole("admin", "superadmin"), async (req, res) => {
+  try {
+    const department = await Department.findById(req.params.id).populate("institution", "name").populate("faculty", "name");
+    if (!department) return res.status(404).json({ message: "Department not found." });
+    if ((department.staff || []).some(s => s.role === "department_admin")) return res.status(409).json({ message: "This department already has a department administrator. Remove or replace the current assignment first." });
+    if (department.pendingAdminInvitation?.user && department.pendingAdminInvitation?.expiresAt > new Date()) return res.status(409).json({ message: "A department administrator verification is already pending. Wait for that user to respond or ask support to clear the pending invitation." });
+    const user = await User.findById(String(req.body.userId || ""));
+    if (!user) return res.status(404).json({ message: "The selected user account could not be found." });
+    if (["admin", "superadmin", "department_admin"].includes(user.role)) return res.status(409).json({ message: "This account already has an administrative role and cannot be assigned through this workflow." });
+    if (user.department && String(user.department) !== String(department._id)) return res.status(409).json({ message: "This user is already linked to another department." });
+    if (!user.email) return res.status(400).json({ message: "This user does not have an email address. Add a verified email to the account first." });
+    const token = crypto.randomBytes(32).toString("hex");
+    department.pendingAdminInvitation = { user: user._id, tokenHash: crypto.createHash("sha256").update(token).digest("hex"), expiresAt: new Date(Date.now() + 48 * 60 * 60 * 1000), requestedAt: new Date() };
+    await department.save();
+    const setupUrl = `https://${department.slug}.examguard.com.ng/department-admin-setup?token=${encodeURIComponent(token)}&mode=existing`;
+    const esc = v => String(v || "").replace(/[&<>\"']/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", "\"":"&quot;", "'":"&#39;" }[ch]));
+    const logo = "https://oau.examguard.com.ng/logo.png";
+    const html = `<div style="background:#f2f5f9;padding:32px 12px;font-family:Arial,sans-serif;color:#1b2d42"><div style="max-width:620px;margin:auto;background:#fff;border:1px solid #e4eaf1;border-radius:16px;overflow:hidden"><div style="background:#102b4e;padding:25px;text-align:center"><img src="${logo}" alt="ExamCompass" style="max-width:150px;max-height:54px"><div style="color:#dce8f5;font-size:11px;letter-spacing:2px;margin-top:10px">DEPARTMENT ADMINISTRATOR VERIFICATION</div></div><div style="padding:32px"><h2 style="color:#102b4e">You have been nominated</h2><p>Hello ${esc(user.fullname || user.username)},</p><p>The central ExamCompass administrator has nominated your existing account to administer <strong>${esc(department.name)}</strong> at <strong>${esc(department.institution?.name)}</strong>.</p><p>Your current account will not be changed until you verify this request. If you accept, your account will receive department administrator access while keeping your existing username, email and password.</p><p style="text-align:center;margin:28px 0"><a href="${setupUrl}" style="display:inline-block;background:#245b91;color:white;padding:14px 24px;border-radius:8px;text-decoration:none;font-weight:bold">Verify and accept assignment</a></p><p style="font-size:12px;color:#66788a">This secure link expires in 48 hours and can only be used once. If you were not expecting this request, you can ignore this email.</p><p>Regards,<br><strong>ExamCompass Team</strong></p></div><div style="padding:18px;background:#f7f9fc;text-align:center;color:#718096;font-size:11px">ExamCompass Africa</div></div></div>`;
+    try { await sendEmail({ to: user.email, subject: `Please verify your ${department.name} administrator assignment`, html, text: `Hello ${user.fullname || user.username}. You have been nominated as administrator for ${department.name}, ${department.institution?.name}. Your existing account details and password will remain unchanged. Verify and accept within 48 hours: ${setupUrl}. Ignore this email if unexpected.` }); }
+    catch (mailError) { department.pendingAdminInvitation = undefined; await department.save(); return res.status(503).json({ message: "The verification email could not be sent. No role changes were made. Please try again later." }); }
+    res.status(202).json({ success: true, message: `Verification email sent to ${user.email}. Their existing account will only be linked after they confirm.` });
+  } catch (e) { res.status(400).json({ message: e.message || "Unable to send administrator verification." }); }
+});
+
+app.post("/api/department-admin/confirm-assignment", async (req, res) => {
+  try {
+    const token = String(req.body.token || "");
+    const slug = String(req.body.departmentSlug || "").toLowerCase();
+    if (!token || !slug) return res.status(400).json({ message: "Invalid verification request." });
+    const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+    const department = await Department.findOne({ slug, "pendingAdminInvitation.tokenHash": tokenHash, "pendingAdminInvitation.expiresAt": { $gt: new Date() } }).populate("institution", "name").populate("faculty", "name");
+    if (!department || !department.pendingAdminInvitation?.user) return res.status(400).json({ message: "This verification link is invalid, expired or already used. Contact your central administrator for a new invitation." });
+    const user = await User.findById(department.pendingAdminInvitation.user);
+    if (!user) return res.status(404).json({ message: "The nominated user account no longer exists." });
+    if (["admin", "superadmin", "department_admin"].includes(user.role) || (user.department && String(user.department) !== String(department._id))) return res.status(409).json({ message: "This account can no longer be assigned. Contact your central administrator." });
+    user.role = "department_admin"; user.userType = "staff"; user.institution = department.institution?._id || department.institution; user.faculty = department.faculty?._id || department.faculty; user.department = department._id; user.emailVerified = true;
+    await user.save();
+    department.staff = (department.staff || []).filter(s => String(s.user) !== String(user._id) && s.role !== "department_admin");
+    department.staff.push({ user: user._id, role: "department_admin" });
+    department.pendingAdminInvitation = undefined;
+    await department.save();
+    const portalUrl = `https://${department.slug}.examguard.com.ng`;
+    const esc = v => String(v || "").replace(/[&<>\"']/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", "\"":"&quot;", "'":"&#39;" }[ch]));
+    const logo = "https://oau.examguard.com.ng/logo.png";
+    const welcome = `<div style="background:#f2f5f9;padding:32px 12px;font-family:Arial,sans-serif;color:#1b2d42"><div style="max-width:620px;margin:auto;background:#fff;border:1px solid #e4eaf1;border-radius:16px;overflow:hidden"><div style="background:#102b4e;padding:25px;text-align:center"><img src="${logo}" alt="ExamCompass" style="max-width:150px;max-height:54px"><div style="color:#dce8f5;font-size:11px;letter-spacing:2px;margin-top:10px">WELCOME TO YOUR DEPARTMENT PORTAL</div></div><div style="padding:32px"><h2 style="color:#102b4e">Welcome, ${esc(user.fullname || user.username)}!</h2><p>Your verification is complete. Your existing ExamCompass account is now linked as the department administrator for <strong>${esc(department.name)}</strong>.</p><p><b>Your account stays the same:</b> keep using your existing username/email and password. You do not need to create another account or set a new password.</p><div style="background:#f3f7fb;padding:16px;border-radius:10px;line-height:1.8;font-size:13px"><b>Username:</b> ${esc(user.username)}<br><b>Department:</b> ${esc(department.name)}<br><b>Faculty:</b> ${esc(department.faculty?.name)}<br><b>Institution:</b> ${esc(department.institution?.name)}</div><h3 style="color:#102b4e;font-size:15px;margin:24px 0 10px">Getting started</h3><ol style="padding-left:20px;line-height:1.8;font-size:13px"><li>Open your department portal below.</li><li>Sign in with your existing ExamCompass username/email and password.</li><li>Explore the department dashboard and review the department profile and academic content.</li><li>Keep your password private. Contact your central administrator if you need assistance.</li></ol><p style="text-align:center;margin:26px 0"><a href="${portalUrl}" style="display:inline-block;background:#245b91;color:#fff;padding:14px 24px;border-radius:8px;text-decoration:none;font-weight:bold">Open my department portal</a></p><p>We are glad to have you on board.</p><p>Warm regards,<br><strong>ExamCompass Team</strong></p></div><div style="padding:18px;background:#f7f9fc;text-align:center;color:#718096;font-size:11px">ExamCompass Africa</div></div></div>`;
+    let welcomeEmailSent = true;
+    try { await sendEmail({ to: user.email, subject: `Welcome as ${department.name} Department Administrator`, html: welcome, text: `Welcome ${user.fullname || user.username}. Your existing account is now the administrator for ${department.name}. Keep using your existing username/email and password. Visit ${portalUrl}. Review your dashboard, keep your password private, and contact your central administrator for help.` }); }
+    catch (mailError) { welcomeEmailSent = false; console.error("Existing-user department welcome email failed:", mailError.message); }
+    res.json({ success: true, message: welcomeEmailSent ? "Verified successfully. Your existing account is now linked to this department. A welcome email has been sent." : "Your existing account is linked successfully, but the welcome email could not be delivered. Contact your central administrator for the portal address." });
+  } catch (e) { res.status(500).json({ message: "Unable to complete this verification. Please contact your central administrator." }); }
 });
 
 // Get departments, optionally scoped to one institution and/or faculty.
