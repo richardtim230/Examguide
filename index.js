@@ -493,6 +493,210 @@ app.use("/api/credit", creditRoutes);
 app.use("/uploads/broadcasts", express.static(path.join(process.cwd(), "uploads/broadcasts")));
 app.use("/api/broadcasts", broadcastsRoutes);
 app.use("/api/oau-wizard", oauWizardChatRoutes);
+// ONE-TIME OAU ACADEMIC DATA + SHORT DEPARTMENT PORTAL SLUG MIGRATION.
+// A MongoDB marker makes this safe to leave in place after the first successful run.
+async function runOAUAcademicMigrationOnce() {
+  const migrationName = "oau-academic-link-and-short-slugs-v1";
+  const migrations = mongoose.connection.collection("system_migrations");
+  const alreadyCompleted = await migrations.findOne({ _id: migrationName });
+  if (alreadyCompleted) {
+    console.log("OAU academic migration already completed; skipping.");
+    return;
+  }
+
+  const institutionCandidates = await Institution.find({
+    $or: [
+      { name: { $regex: "Obafemi\\s+Awolowo\\s+University", $options: "i" } },
+      { abbreviation: { $regex: "^OAU$", $options: "i" } }
+    ]
+  }).sort({ createdAt: 1 }).exec();
+
+  const oau = institutionCandidates.find(item =>
+    /^Obafemi\s+Awolowo\s+University(?:\s*\(OAU\))?$/i.test(String(item.name || "").trim())
+  ) || institutionCandidates.find(item => /^OAU$/i.test(String(item.abbreviation || "").trim()));
+
+  if (!oau) {
+    throw new Error("Obafemi Awolowo University (OAU) institution record was not found. Create/confirm it in the Institutions collection, then restart to retry.");
+  }
+
+  if (!String(oau.abbreviation || "").trim()) {
+    oau.abbreviation = "OAU";
+    await oau.save();
+  }
+
+  const normalizeFacultyName = value => String(value || "")
+    .normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+    .trim().replace(/\s+/g, " ").toLowerCase();
+
+  // Merge same-named faculties before assigning them all to OAU. References in
+  // Departments and Users are redirected to the retained faculty document.
+  const faculties = await Faculty.find({}).sort({ createdAt: 1, _id: 1 }).exec();
+  const facultyGroups = new Map();
+  for (const faculty of faculties) {
+    const key = normalizeFacultyName(faculty.name);
+    if (!key) {
+      faculty.institution = oau._id;
+      await faculty.save();
+      continue;
+    }
+    if (!facultyGroups.has(key)) facultyGroups.set(key, []);
+    facultyGroups.get(key).push(faculty);
+  }
+
+  let mergedFacultyCount = 0;
+  for (const group of facultyGroups.values()) {
+    group.sort((a, b) => {
+      const aOau = String(a.institution || "") === String(oau._id) ? 0 : 1;
+      const bOau = String(b.institution || "") === String(oau._id) ? 0 : 1;
+      return aOau - bOau || String(a._id).localeCompare(String(b._id));
+    });
+    const canonical = group[0];
+
+    for (const duplicate of group.slice(1)) {
+      await Department.updateMany(
+        { faculty: duplicate._id },
+        { $set: { faculty: canonical._id } }
+      );
+      await User.collection.updateMany(
+        { faculty: { $in: [duplicate._id, String(duplicate._id)] } },
+        { $set: { faculty: canonical._id } }
+      );
+      await Faculty.deleteOne({ _id: duplicate._id });
+      mergedFacultyCount += 1;
+    }
+
+    if (String(canonical.institution || "") !== String(oau._id)) {
+      canonical.institution = oau._id;
+      await canonical.save();
+    }
+  }
+
+  // Ensure even legacy departments with a missing/broken faculty reference can
+  // be placed under OAU without deleting their department records.
+  let fallbackFaculty = await Faculty.findOne({
+    institution: oau._id,
+    name: "Unassigned Faculty"
+  }).exec();
+
+  const departments = await Department.find({}).sort({ _id: 1 }).exec();
+  const validFacultyIds = new Set((await Faculty.find({ institution: oau._id }).select("_id").lean())
+    .map(item => String(item._id)));
+
+  for (const department of departments) {
+    if (!department.faculty || !validFacultyIds.has(String(department.faculty))) {
+      if (!fallbackFaculty) {
+        fallbackFaculty = await Faculty.create({
+          name: "Unassigned Faculty",
+          institution: oau._id
+        });
+        validFacultyIds.add(String(fallbackFaculty._id));
+      }
+      department.faculty = fallbackFaculty._id;
+    }
+    department.institution = oau._id;
+    await department.save();
+    await User.collection.updateMany(
+      { department: { $in: [department._id, String(department._id)] } },
+      { $set: { institution: oau._id, faculty: department.faculty, department: department._id } }
+    );
+  }
+
+  // Faculty-only users are also brought into the same institution scope.
+  const oauFacultyIds = (await Faculty.find({ institution: oau._id }).select("_id").lean()).map(item => item._id);
+  if (oauFacultyIds.length) {
+    await User.collection.updateMany(
+      { faculty: { $in: oauFacultyIds.concat(oauFacultyIds.map(String)) } },
+      { $set: { institution: oau._id } }
+    );
+  }
+
+  // Compact, readable portal labels. Department display names are NOT changed.
+  const shortTerms = {
+    biochemistry: "biochem", molecular: "mol", biology: "bio",
+    computer: "comp", computing: "comp", science: "sci",
+    engineering: "eng", technology: "tech", electrical: "elect",
+    electronic: "elect", electronics: "elect", mechanical: "mech",
+    agricultural: "agric", agriculture: "agric", medicine: "med",
+    medical: "med", pharmacy: "pharm", education: "edu",
+    environmental: "env", management: "mgt", accounting: "acct",
+    political: "pol", sociology: "socio", linguistics: "ling",
+    statistics: "stats", mathematics: "math", mathematical: "math",
+    physics: "phys", chemistry: "chem", microbiology: "micro",
+    anatomy: "anat", physiology: "physio", dentistry: "dent",
+    nursing: "nurs", architecture: "arch", law: "law",
+    economics: "econ", history: "hist", philosophy: "philo",
+    psychology: "psych", geology: "geo", geography: "geog",
+    zoology: "zool", botany: "bot", agricultural: "agric",
+    production: "prod", animal: "anim", veterinary: "vet",
+    communication: "comm", journalism: "journ", theatre: "theatre",
+    performing: "perform", arts: "arts", language: "lang",
+    literature: "lit", public: "pub", administration: "admin",
+    international: "intl", relations: "rel", social: "soc",
+    statistics: "stats", information: "info", materials: "mat",
+    metallurgical: "met", mining: "min", petroleum: "petro",
+    civil: "civil", structural: "struct", quantity: "qst",
+    surveying: "survey", estate: "estate", urban: "urban",
+    regional: "reg", planning: "plan", food: "food",
+    nutrition: "nutri", family: "family", consumer: "cons",
+    primary: "prim", health: "health", technology: "tech"
+  };
+  const ignoredWords = new Set(["department", "faculty", "of", "and", "the", "in", "for"]);
+
+  const compactDepartmentPart = value => {
+    const words = String(value || "").toLowerCase().normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .match(/[a-z0-9]+/g) || [];
+    const useful = words.filter(word => !ignoredWords.has(word));
+    if (!useful.length) return "dept";
+    let parts = useful.map(word => shortTerms[word] || (word.length > 7 ? word.slice(0, 6) : word));
+    parts = parts.filter((part, index) => parts.indexOf(part) === index);
+    // For long multi-part titles, keep the portal identity compact while
+    // retaining enough of the subject name to be recognizable.
+    if (parts.length > 3) parts = [parts[0], parts.slice(1, 3).join("")];
+    let result = parts.slice(0, 3).join("-");
+    result = result.replace(/[^a-z0-9-]/g, "").replace(/-+/g, "-").replace(/^-|-$/g, "");
+    return result.slice(0, 25).replace(/-+$/g, "") || "dept";
+  };
+
+  // First move every existing slug out of the way so the unique MongoDB slug
+  // index cannot collide with a new compact slug during the migration.
+  for (const department of departments) {
+    const temporarySlug = `oau-mig-${String(department._id).replace(/[^a-f0-9]/gi, "").slice(-18)}`;
+    await Department.updateOne({ _id: department._id }, { $set: { slug: temporarySlug } });
+  }
+
+  const usedSlugs = new Set();
+  for (const department of departments) {
+    const base = `${compactDepartmentPart(department.name)}-oau`.slice(0, 40).replace(/-+$/g, "");
+    let candidate = base;
+    let suffix = 2;
+    while (usedSlugs.has(candidate) || await Department.exists({ slug: candidate, _id: { $ne: department._id } })) {
+      const tail = `-${suffix++}`;
+      candidate = `${base.slice(0, 40 - tail.length)}${tail}`;
+    }
+    usedSlugs.add(candidate);
+    await Department.updateOne(
+      { _id: department._id },
+      { $set: { slug: candidate, institution: oau._id } }
+    );
+  }
+
+  await migrations.insertOne({
+    _id: migrationName,
+    completedAt: new Date(),
+    institutionId: oau._id,
+    facultyCount: await Faculty.countDocuments({ institution: oau._id }),
+    departmentCount: departments.length,
+    mergedFacultyCount
+  });
+
+  console.log(
+    `OAU academic migration complete: ${departments.length} department(s), ` +
+    `${await Faculty.countDocuments({ institution: oau._id })} faculty/faculties, ` +
+    `${mergedFacultyCount} duplicate faculty record(s) merged.`
+  );
+}
+
 // TEMPORARY ONE-TIME DEPARTMENT PORTAL MIGRATION.
 // The database marker prevents this from running again on later restarts.
 // Remove this block after the deployment logs show "Department portal migration complete".
@@ -540,6 +744,7 @@ mongoose.connect(MONGODB_URI)
     } catch (facultyIndexError) { console.error("Faculty index migration warning:", facultyIndexError.message); }
     try {
       await runDepartmentPortalMigrationOnce();
+      await runOAUAcademicMigrationOnce();
     } catch (migrationError) {
       // Do not prevent the API from starting; the migration can retry on the next restart.
       console.error("Department portal migration failed:", migrationError);
