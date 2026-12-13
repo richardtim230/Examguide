@@ -11,6 +11,13 @@ import PastQuestion from "../models/PastQuestion.js";
 import authMiddleware from "../middleware/auth.js";
 
 const router = express.Router();
+
+// Older departments were created before the portal's published flag existed.
+// Treat a missing flag as published, while continuing to hide departments
+// that an administrator has explicitly set to published: false.
+const publicDepartmentFilter = {
+  $or: [{ published: true }, { published: { $exists: false } }]
+};
 const idOf = user => String(user?._id || user?.id || "");
 const globalAdmin = user => ["admin", "superadmin"].includes(String(user?.role || "").toLowerCase());
 const clean = value => String(value ?? "").trim();
@@ -58,7 +65,7 @@ router.get("/resolve-host", async (req, res) => {
   try {
     const slug = departmentSlugFromHostname(req.query.hostname);
     if (!slug) return res.status(400).json({ success: false, message: `Use a department subdomain under ${BASE_DOMAIN}` });
-    const department = await Department.findOne({ slug, published: true })
+    const department = await Department.findOne({ slug, ...publicDepartmentFilter })
       .populate("faculty", "name")
       .select("name slug faculty subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses announcements published")
       .lean();
@@ -77,7 +84,7 @@ router.get("/resolve-host/content", async (req, res) => {
   try {
     const slug = departmentSlugFromHostname(req.query.hostname);
     if (!slug) return res.status(400).json({ success: false, message: `Use a department subdomain under ${BASE_DOMAIN}` });
-    const department = await Department.findOne({ slug, published: true }).select("_id").lean();
+    const department = await Department.findOne({ slug, ...publicDepartmentFilter }).select("_id").lean();
     if (!department) return res.status(404).json({ success: false, message: "Department website not found" });
     const filter = { departmentId: department._id, published: true };
     if (req.query.type) filter.type = req.query.type;
@@ -98,7 +105,7 @@ router.get("/resolve-host/content", async (req, res) => {
 // Public directory: published departments only.
 router.get("/", async (req, res) => {
   try {
-    const filter = { published: true };
+    const filter = { ...publicDepartmentFilter };
     if (req.query.faculty && mongoose.Types.ObjectId.isValid(String(req.query.faculty))) filter.faculty = req.query.faculty;
     const departments = await Department.find(filter).populate("faculty", "name")
       .select("name slug subtitle description logo backgroundImage accentColor faculty courses")
@@ -110,7 +117,7 @@ router.get("/", async (req, res) => {
 // Public department website data.
 router.get("/:slug", async (req, res) => {
   try {
-    const department = await Department.findOne({ slug: slugify(req.params.slug), published: true })
+    const department = await Department.findOne({ slug: slugify(req.params.slug), ...publicDepartmentFilter })
       .populate("faculty", "name")
       .select("name slug faculty subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses announcements published")
       .lean();
@@ -126,7 +133,7 @@ router.get("/:slug", async (req, res) => {
 // Public academic content feed, filtered strictly to one department.
 router.get("/:slug/content", async (req, res) => {
   try {
-    const department = await Department.findOne({ slug: slugify(req.params.slug), published: true }).select("_id").lean();
+    const department = await Department.findOne({ slug: slugify(req.params.slug), ...publicDepartmentFilter }).select("_id").lean();
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
     const filter = { departmentId: department._id, published: true };
     if (req.query.type) filter.type = req.query.type;
