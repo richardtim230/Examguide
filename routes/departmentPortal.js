@@ -8,6 +8,10 @@ import Course from "../models/Course.js";
 import Resource from "../models/Resource.js";
 import LectureNote from "../models/LectureNote.js";
 import PastQuestion from "../models/PastQuestion.js";
+import User from "../models/User.js";
+import bcrypt from "bcryptjs";
+import crypto from "crypto";
+import { sendEmail } from "../services/emailService.js";
 import authMiddleware from "../middleware/auth.js";
 
 const router = express.Router();
@@ -30,7 +34,7 @@ async function getDepartment(ref) {
 async function membership(req, department, allowed = []) {
   if (!req.user || !department) return false;
   if (globalAdmin(req.user)) return true;
-  const entry = department.staff.find(item => String(item.user) === idOf(req.user));
+  const entry = department.staff.find(item => idOf(item.user) === idOf(req.user));
   return Boolean(entry && (!allowed.length || allowed.includes(entry.role)));
 }
 function requireAuth(req, res, next) { return authMiddleware(req, res, next); }
@@ -156,13 +160,14 @@ router.get("/:slug/dashboard", requireAuth, async (req, res) => {
   try {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    await department.populate("staff.user", "fullname username studentId email role active status");
     if (!(await membership(req, department))) return res.status(403).json({ success: false, message: "You are not assigned to this department" });
     const [contentCount, examCount, courseCount] = await Promise.all([
       DepartmentContent.countDocuments({ departmentId: department._id }),
       ExamSet.countDocuments({ departmentId: department._id }),
       Course.countDocuments({ departmentId: department._id })
     ]);
-    const staffRole = department.staff.find(s => String(s.user) === idOf(req.user))?.role || (globalAdmin(req.user) ? "global_admin" : "");
+    const staffRole = department.staff.find(s => idOf(s.user) === idOf(req.user))?.role || (globalAdmin(req.user) ? "global_admin" : "");
     res.json({ success: true, department, permissions: { role: staffRole }, stats: { content: contentCount, examinations: examCount, courses: courseCount, announcements: department.announcements.length } });
   } catch (error) { res.status(500).json({ success: false, message: "Unable to load department dashboard" }); }
 });
@@ -192,20 +197,116 @@ router.patch("/:slug/settings", requireAuth, async (req, res) => {
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
 });
 
-// Assign / update department staff. Only global administrators can grant access.
-router.post("/:slug/staff", requireAuth, async (req, res) => {
+
+// Search staff accounts by public username or student/user ID only. Email and MongoDB IDs are intentionally excluded.
+router.get("/:slug/staff/search", requireAuth, async (req, res) => {
   try {
-    if (!globalAdmin(req.user)) return res.status(403).json({ success: false, message: "Only platform administrators can assign department staff" });
+    if (!globalAdmin(req.user)) return res.status(403).json({ success: false, message: "Only platform administrators can search staff accounts" });
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
-    const { userId, role } = req.body;
-    if (!mongoose.Types.ObjectId.isValid(String(userId)) || !["department_admin", "lecturer", "editor"].includes(role)) return res.status(400).json({ success: false, message: "A valid userId and department role are required" });
-    const existing = department.staff.find(item => String(item.user) === String(userId));
-    if (existing) existing.role = role;
-    else department.staff.push({ user: userId, role });
+    const q = clean(req.query.q);
+    if (q.length < 2) return res.json({ success: true, users: [] });
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const users = await User.find({ $or: [{ username: new RegExp(`^${escaped}`, "i") }, { studentId: new RegExp(`^${escaped}`, "i") }] })
+      .select("fullname username studentId email role department")
+      .limit(12).lean();
+    res.json({ success: true, users: users.map(u => ({
+      userId: u.studentId || u.username, username: u.username, fullname: u.fullname,
+      emailAvailable: Boolean(u.email), alreadyAssigned: (department.staff || []).some(s => String(s.user) === String(u._id))
+    })) });
+  } catch (error) { res.status(500).json({ success: false, message: "Unable to search user accounts" }); }
+});
+
+// Invite an existing account or create a new staff account. Access is granted only after email acceptance.
+router.post("/:slug/staff/invite", requireAuth, async (req, res) => {
+  let createdUser = null;
+  try {
+    if (!globalAdmin(req.user)) return res.status(403).json({ success: false, message: "Only platform administrators can invite department staff" });
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    const role = clean(req.body.role);
+    if (!["department_admin", "lecturer", "editor"].includes(role)) return res.status(400).json({ success: false, message: "Choose a valid department role" });
+    let user;
+    if (req.body.mode === "new") {
+      const fullname = clean(req.body.fullname), username = clean(req.body.username), email = clean(req.body.email).toLowerCase();
+      if (!fullname || !/^[a-zA-Z0-9_.-]{3,30}$/.test(username) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+        return res.status(400).json({ success: false, message: "Enter a full name, valid username and valid email address" });
+      if (await User.findOne({ $or: [{ username }, { email }] }).select("_id").lean())
+        return res.status(409).json({ success: false, message: "That username or email is already registered. Search for the existing account instead." });
+      const setupToken = crypto.randomBytes(32).toString("hex");
+      const password = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 12);
+      createdUser = await User.create({
+        fullname, username, email, password, role: "department_admin", userType: "staff",
+        institution: department.institution, faculty: department.faculty, department: department._id,
+        active: false, approved: false, status: "pending", emailVerified: false,
+        resetPasswordToken: crypto.createHash("sha256").update(setupToken).digest("hex"),
+        resetPasswordExpires: new Date(Date.now() + 48 * 60 * 60 * 1000),
+        meta: { pendingDepartmentRole: role }
+      });
+      user = createdUser;
+      const portal = `https://${department.slug}.examguard.com.ng/department-staff-setup?token=${encodeURIComponent(setupToken)}&slug=${encodeURIComponent(department.slug)}`;
+      await sendEmail({ to: email, subject: `Accept your ${department.name} staff invitation`,
+        text: `Hello ${fullname}, you have been invited as ${role.replace("_"," ")} for ${department.name}. Set your password and accept within 48 hours: ${portal}`,
+        html: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;padding:28px;color:#183047"><h2>ExamCompass staff invitation</h2><p>Hello ${fullname},</p><p>You have been invited to join <b>${department.name}</b> as <b>${role.replace("_"," ")}</b>.</p><p>Use the secure link below to verify your email, choose a password and accept the invitation. The link expires in 48 hours.</p><p><a href="${portal}" style="display:inline-block;padding:13px 20px;background:#5145e5;color:#fff;text-decoration:none;border-radius:8px">Verify and accept invitation</a></p></div>` });
+    } else {
+      const key = clean(req.body.userId);
+      if (!key) return res.status(400).json({ success: false, message: "Search for a user by username or user ID first" });
+      user = await User.findOne({ $or: [{ username: key }, { studentId: key }] });
+      if (!user) return res.status(404).json({ success: false, message: "No account matches that username or user ID" });
+      if (!user.email) return res.status(400).json({ success: false, message: "This account has no email address for verification" });
+      if ((department.staff || []).some(s => String(s.user) === String(user._id))) return res.status(409).json({ success: false, message: "This user already has department access" });
+      const token = crypto.randomBytes(32).toString("hex");
+      department.pendingStaffInvitations = (department.pendingStaffInvitations || []).filter(x => String(x.user) !== String(user._id));
+      department.pendingStaffInvitations.push({ user: user._id, role, tokenHash: crypto.createHash("sha256").update(token).digest("hex"), expiresAt: new Date(Date.now()+48*60*60*1000) });
+      await department.save();
+      const portal = `https://${department.slug}.examguard.com.ng/department-staff-setup?token=${encodeURIComponent(token)}&slug=${encodeURIComponent(department.slug)}&existing=1`;
+      await sendEmail({ to: user.email, subject: `Accept your ${department.name} staff invitation`,
+        text: `Hello ${user.fullname || user.username}, you have been invited as ${role.replace("_"," ")} for ${department.name}. Review and accept within 48 hours: ${portal}`,
+        html: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;padding:28px;color:#183047"><h2>ExamCompass staff invitation</h2><p>Hello ${user.fullname || user.username},</p><p>You have been invited to join <b>${department.name}</b> as <b>${role.replace("_"," ")}</b>.</p><p>Your existing account and password will remain unchanged. Verify and accept this invitation below.</p><p><a href="${portal}" style="display:inline-block;padding:13px 20px;background:#5145e5;color:#fff;text-decoration:none;border-radius:8px">Review and accept invitation</a></p></div>` });
+    }
+    res.status(202).json({ success: true, message: "Invitation email sent. Department access will be activated after acceptance." });
+  } catch (error) {
+    if (createdUser) await User.deleteOne({ _id: createdUser._id }).catch(() => {});
+    res.status(400).json({ success: false, message: "Unable to send staff invitation", detail: error.message });
+  }
+});
+
+// Accept an emailed staff invitation. Existing users keep their password; newly created users set one here.
+router.post("/:slug/staff/accept", async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    const token = clean(req.body.token);
+    if (!token) return res.status(400).json({ success: false, message: "Invitation token is required" });
+    const hash = crypto.createHash("sha256").update(token).digest("hex");
+    const pending = (department.pendingStaffInvitations || []).find(x => x.tokenHash === hash && x.expiresAt > new Date());
+    if (pending) {
+      const user = await User.findById(pending.user);
+      if (!user) return res.status(404).json({ success: false, message: "Invited account no longer exists" });
+      department.staff = (department.staff || []).filter(x => String(x.user) !== String(user._id));
+      department.staff.push({ user: user._id, role: pending.role });
+      user.userType = "staff"; user.institution = department.institution; user.faculty = department.faculty; user.department = department._id; user.emailVerified = true;
+      await user.save();
+      department.pendingStaffInvitations = department.pendingStaffInvitations.filter(x => x.tokenHash !== hash);
+      await department.save();
+      return res.json({ success: true, message: "Invitation accepted. You can now sign in to the department portal." });
+    }
+    const user = await User.findOne({ resetPasswordToken: hash, resetPasswordExpires: { $gt: new Date() } });
+    if (!user || String(user.department) !== String(department._id)) return res.status(400).json({ success: false, message: "This invitation is invalid, expired or already used" });
+    const password = String(req.body.password || "");
+    if (password.length < 10) return res.status(400).json({ success: false, message: "Choose a password with at least 10 characters" });
+    user.password = await bcrypt.hash(password, 12); user.resetPasswordToken = undefined; user.resetPasswordExpires = undefined;
+    user.active = true; user.approved = true; user.status = "active"; user.emailVerified = true; user.userType = "staff";
+    await user.save();
+    department.staff.push({ user: user._id, role: user.meta?.pendingDepartmentRole || "editor" });
     await department.save();
-    res.json({ success: true, staff: department.staff });
+    res.json({ success: true, message: "Account verified and staff invitation accepted. You can now sign in." });
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
+});
+
+// Assign / update department staff. Only global administrators can grant access.
+router.post("/:slug/staff", requireAuth, async (req, res) => {
+  return res.status(410).json({ success: false, message: "Direct staff assignment is disabled. Use the email invitation workflow so the user can verify and accept access." });
 });
 router.delete("/:slug/staff/:userId", requireAuth, async (req, res) => {
   try {
@@ -282,6 +383,28 @@ router.post("/:slug/link-existing", requireAuth, async (req, res) => {
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
 });
 
+
+// Search the central examination bank by exact access code or course/subject code.
+router.get("/:slug/examinations/search", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin", "lecturer", "editor"]))) return res.status(403).json({ success: false, message: "Insufficient department permissions" });
+    const q = clean(req.query.q);
+    if (q.length < 2) return res.json({ success: true, examinations: [] });
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const exams = await ExamSet.find({ $or: [{ accessCode: q }, { subject: new RegExp(escaped, "i") }, { title: new RegExp(escaped, "i") }] })
+      .populate("createdBy", "fullname username studentId role").limit(20).lean();
+    res.json({ success: true, examinations: exams.map(exam => ({
+      _id: exam._id, title: exam.title, subject: exam.subject, accessCode: exam.accessCode,
+      examType: exam.examType, departmentId: exam.departmentId,
+      creator: exam.createdBy ? { fullname: exam.createdBy.fullname, username: exam.createdBy.username, userId: exam.createdBy.studentId || exam.createdBy.username } : null,
+      creatorIsDepartmentAdmin: (department.staff || []).some(st => st.role === "department_admin" && idOf(st.user) === String(exam.createdBy?._id)),
+      attached: String(exam.departmentId || "") === String(department._id)
+    })) });
+  } catch (error) { res.status(500).json({ success: false, message: "Unable to search examinations" }); }
+});
+
 // Attach an existing central ExamSet to a department without creating a second exam engine.
 router.post("/:slug/examinations/:examId/attach", requireAuth, async (req, res) => {
   try {
@@ -290,7 +413,12 @@ router.post("/:slug/examinations/:examId/attach", requireAuth, async (req, res) 
     if (!(await membership(req, department, ["department_admin", "lecturer", "editor"]))) return res.status(403).json({ success: false, message: "Insufficient department permissions" });
     const exam = await ExamSet.findById(req.params.examId);
     if (!exam) return res.status(404).json({ success: false, message: "Examination not found" });
-    if (!globalAdmin(req.user) && String(exam.createdBy) !== idOf(req.user)) return res.status(403).json({ success: false, message: "You can only attach examinations you own" });
+    const creatorIsDepartmentAdmin = (department.staff || []).some(st => st.role === "department_admin" && idOf(st.user) === String(exam.createdBy));
+    const currentRole = (department.staff || []).find(st => String(st.user) === idOf(req.user))?.role;
+    // A department administrator may attach any matching exam to curate/upload questions.
+    // Other staff may attach only an exam created by a user who is a department administrator.
+    if (!globalAdmin(req.user) && currentRole !== "department_admin" && !creatorIsDepartmentAdmin)
+      return res.status(403).json({ success: false, message: "The exam creator must have department administrator access, or a department administrator must attach it to enable departmental question management." });
     if (exam.departmentId && String(exam.departmentId) !== String(department._id)) return res.status(409).json({ success: false, message: "This examination already belongs to another department" });
     exam.departmentId = department._id;
     await exam.save();
