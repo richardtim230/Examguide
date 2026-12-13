@@ -1,13 +1,48 @@
 import mongoose from "mongoose";
 
+const DepartmentStaffSchema = new mongoose.Schema({
+  user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+  role: { type: String, enum: ["department_admin", "lecturer", "editor"], required: true },
+  addedAt: { type: Date, default: Date.now }
+}, { _id: false });
+
+const DepartmentAnnouncementSchema = new mongoose.Schema({
+  title: { type: String, required: true, trim: true, maxlength: 180 },
+  body: { type: String, required: true, maxlength: 12000 },
+  pinned: { type: Boolean, default: false },
+  published: { type: Boolean, default: true },
+  createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+});
+
 const DepartmentSchema = new mongoose.Schema({
   name: { type: String, required: true, trim: true },
+  slug: { type: String, trim: true, lowercase: true, index: true },
   faculty: { type: mongoose.Schema.Types.ObjectId, ref: "Faculty", required: true },
-  // ADDITIONAL FIELDS
   backgroundImage: { type: String, default: "" },
   subtitle: { type: String, default: "" },
-  courses: { type: [String], default: [] }
+  courses: { type: [String], default: [] },
+  description: { type: String, default: "" },
+  welcomeMessage: { type: String, default: "" },
+  logo: { type: String, default: "" },
+  accentColor: { type: String, default: "#5145e5" },
+  contactEmail: { type: String, default: "" },
+  contactPhone: { type: String, default: "" },
+  website: { type: String, default: "" },
+  published: { type: Boolean, default: true, index: true },
+  staff: { type: [DepartmentStaffSchema], default: [] },
+  announcements: { type: [DepartmentAnnouncementSchema], default: [] }
 }, { timestamps: true });
 
-// Prevent OverwriteModelError in dev/hot-reload/multiple imports
+DepartmentSchema.pre("validate", function(next) {
+  if (!this.slug && this.name) {
+    this.slug = this.name.toLowerCase().normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "").slice(0, 63).replace(/-+$/g, "");
+  }
+  next();
+});
+
+DepartmentSchema.index({ slug: 1 }, { unique: true, sparse: true });
 export default mongoose.models.Department || mongoose.model("Department", DepartmentSchema);

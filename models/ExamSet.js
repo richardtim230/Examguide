@@ -65,6 +65,7 @@ const ExamSetSchema = new mongoose.Schema({
     default: "cbt"
   },
 
+  departmentId: { type: mongoose.Schema.Types.ObjectId, ref: "Department", default: null, index: true },
   createdBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "User",

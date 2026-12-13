@@ -10,6 +10,7 @@ const ResourceSchema = new mongoose.Schema({
   description: { type: String, default: "" },
   type: { type: String, enum: ["pdf", "document", "presentation", "spreadsheet", "video", "audio", "image", "archive", "file", "other"], default: "other" },
   course: { type: String, default: "" },
+  departmentId: { type: mongoose.Schema.Types.ObjectId, ref: "Department", default: null, index: true },
   // GridFS file ID (for files stored in MongoDB)
   fileId: { type: mongoose.Schema.Types.ObjectId, default: null },
   // External link

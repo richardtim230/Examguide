@@ -13,6 +13,9 @@ const CourseSchema = new Schema({
   level: { type: String, default: "" }, // e.g. "100 Level", "200 Level"
   faculty: { type: String, default: "" },
   department: { type: String, default: "" },
+  departmentId: { type: Schema.Types.ObjectId, ref: "Department", default: null, index: true },
+  semester: { type: String, default: "" },
+  academicYear: { type: String, default: "" },
   booksCount: { type: Number, default: 0 },
   imageUrl: { type: String, default: "" },
   cover: {

@@ -8,6 +8,7 @@ const PastQuestionSchema = new mongoose.Schema({
   description: String,
  fileUrl: { type: [String], required: true }, // Now always array!
   mimetype: [String], 
+  departmentId: { type: mongoose.Schema.Types.ObjectId, ref: "Department", default: null, index: true },
   uploadedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
   createdAt: { type: Date, default: Date.now }
 });
