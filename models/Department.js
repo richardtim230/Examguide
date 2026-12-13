@@ -33,6 +33,12 @@ const DepartmentSchema = new mongoose.Schema({
   website: { type: String, default: "" },
   published: { type: Boolean, default: true, index: true },
   staff: { type: [DepartmentStaffSchema], default: [] },
+  pendingAdminInvitation: {
+    user: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    tokenHash: { type: String, default: "" },
+    expiresAt: { type: Date, default: null },
+    requestedAt: { type: Date, default: null }
+  },
   announcements: { type: [DepartmentAnnouncementSchema], default: [] }
 }, { timestamps: true });
 
