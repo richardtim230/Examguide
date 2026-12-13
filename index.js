@@ -441,9 +441,53 @@ app.use("/api/credit", creditRoutes);
 app.use("/uploads/broadcasts", express.static(path.join(process.cwd(), "uploads/broadcasts")));
 app.use("/api/broadcasts", broadcastsRoutes);
 app.use("/api/oau-wizard", oauWizardChatRoutes);
+// TEMPORARY ONE-TIME DEPARTMENT PORTAL MIGRATION.
+// The database marker prevents this from running again on later restarts.
+// Remove this block after the deployment logs show "Department portal migration complete".
+async function runDepartmentPortalMigrationOnce() {
+  const migrationName = "department-portal-slugs-v1";
+  const migrations = mongoose.connection.collection("system_migrations");
+  const alreadyCompleted = await migrations.findOne({ _id: migrationName });
+  if (alreadyCompleted) {
+    console.log("Department portal migration already completed; skipping.");
+    return;
+  }
+
+  const slugifyDepartment = value => String(value || "").toLowerCase().normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")
+    .slice(0, 55).replace(/-+$/g, "");
+
+  const departments = await Department.find({}).select("_id name slug").sort({ _id: 1 }).lean();
+  const usedSlugs = new Set();
+  for (const department of departments) {
+    const base = slugifyDepartment(department.name) || `department-${String(department._id).slice(-6)}`;
+    let slug = base;
+    let suffix = 2;
+    while (usedSlugs.has(slug)) {
+      slug = `${base.slice(0, 63 - String(suffix).length - 1)}-${suffix++}`;
+    }
+    usedSlugs.add(slug);
+    if (department.slug !== slug) {
+      await Department.updateOne({ _id: department._id }, { $set: { slug } });
+    }
+  }
+
+  await migrations.insertOne({ _id: migrationName, completedAt: new Date(), departmentCount: departments.length });
+  console.log(`Department portal migration complete: ${departments.length} department(s) processed.`);
+}
+
 mongoose.connect(MONGODB_URI)
-  .then(()=>console.log("MongoDB connected"))
-  .catch(err=>console.error("MongoDB error", err));
+  .then(async () => {
+    console.log("MongoDB connected");
+    try {
+      await runDepartmentPortalMigrationOnce();
+    } catch (migrationError) {
+      // Do not prevent the API from starting; the migration can retry on the next restart.
+      console.error("Department portal migration failed:", migrationError);
+    }
+  })
+  .catch(err => console.error("MongoDB error", err));
 
 app.use("/api/users", usersRoutes);
 
