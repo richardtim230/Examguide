@@ -377,13 +377,68 @@ if (!MONGODB_URI || !JWT_SECRET || !FRONTEND_ORIGIN) {
 const UPLOAD_DIR = process.env.UPLOAD_DIR || path.join(process.cwd(), "uploads");
 app.use("/uploads", express.static(UPLOAD_DIR, { maxAge: "100d" }));
 
-const rawOrigins = (process.env.ALLOWED_ORIGINS || "https://newschapp.vercel.app").split(",").map(s => s.trim()).filter(Boolean);
-const devOrigins = ["https://drich.examguard.com.ng", "https://departments-lime.vercel.app", "https://ambassadors-phi.vercel.app", "https://ambassador.examguard.com.ng", "https://newschapp-g3nxqj96q-richardtim230s-projects.vercel.app", "https://tutor-rosy.vercel.app", "https://www.examguard.com.ng", "https://codecx.examguard.com.ng", "https://new-sch-app-je3v.vercel.app", "https://registrar.examguard.com.ng", "https://newschapp.vercel.app", "https://oau.examguard.com.ng", "https://examguard.goldlincschools.com.ng", "https://www.examguard.com.ng"];
-const ALLOWED_ORIGINS = Array.from(new Set([...rawOrigins, ...devOrigins]));
+const rawOrigins = (process.env.ALLOWED_ORIGINS || "https://newschapp.vercel.app")
+  .split(",").map(value => value.trim()).filter(Boolean);
+const devOrigins = [
+  "https://drich.examguard.com.ng",
+  "https://ambassadors-phi.vercel.app",
+  "https://ambassador.examguard.com.ng",
+  "https://newschapp-g3nxqj96q-richardtim230s-projects.vercel.app",
+  "https://tutor-rosy.vercel.app",
+  "https://www.examguard.com.ng",
+  "https://codecx.examguard.com.ng",
+  "https://new-sch-app-je3v.vercel.app",
+  "https://registrar.examguard.com.ng",
+  "https://newschapp.vercel.app",
+  "https://oau.examguard.com.ng",
+  "https://examguard.goldlincschools.com.ng"
+];
+
+// Keep the configured production frontend origins, legacy environment variable
+// spelling, and existing explicitly trusted origins working.
+const ALLOWED_ORIGINS = Array.from(new Set([
+  ...rawOrigins,
+  FRONTEND_ORIGIN,
+  FROTEND_ORIGIN,
+  ...devOrigins
+].filter(value => typeof value === "string" && value.trim()).map(value => value.trim().replace(/\/$/, ""))));
+
+// Department websites use one DNS label directly under examguard.com.ng:
+// chemistry.examguard.com.ng, physics.examguard.com.ng, etc.
+// Accept HTTPS origins only, with no port/path/query/hash and no nested subdomains.
+const DEPARTMENT_SUBDOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.examguard\.com\.ng$/i;
+const RESERVED_EXAMCOMPASS_SUBDOMAINS = new Set([
+  "www", "api", "admin", "mail", "ftp", "cdn", "static", "app",
+  "drich", "ambassador", "ambassadors", "codecx", "registrar", "newschapp", "oau"
+]);
+
+function isAllowedDepartmentOrigin(origin) {
+  if (typeof origin !== "string" || !origin) return false;
+
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return false;
+    // Browser Origin headers are serialized origins, not full URLs.
+    if (parsed.origin !== origin) return false;
+
+    const hostname = parsed.hostname.toLowerCase();
+    if (!DEPARTMENT_SUBDOMAIN_PATTERN.test(hostname)) return false;
+
+    const departmentSlug = hostname.slice(0, -".examguard.com.ng".length);
+    return !RESERVED_EXAMCOMPASS_SUBDOMAINS.has(departmentSlug);
+  } catch {
+    return false;
+  }
+}
+
+// Shared by Express CORS and Socket.IO so both transports enforce identical rules.
+function isAllowedOrigin(origin) {
+  return !origin || ALLOWED_ORIGINS.includes(origin) || isAllowedDepartmentOrigin(origin);
+}
+
 const corsOptions = {
   origin: function (origin, callback) {
-    if (!origin) return callback(null, true);
-    if (ALLOWED_ORIGINS.indexOf(origin) !== -1) return callback(null, true);
+    if (isAllowedOrigin(origin)) return callback(null, true);
     return callback(new Error("CORS policy: This origin is not allowed: " + origin));
   },
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -405,10 +460,7 @@ app.use(express.json({
 }));
 app.use(express.urlencoded({ limit: '20mb', extended: true }));
 
-app.use(cors({
-  origin: true,
-  credentials: true,
-}));
+// Do not add a second permissive CORS middleware here; corsOptions above is authoritative.
 app.use(cookieParser());
 // Render runs behind one trusted reverse proxy. Avoid trust-proxy=true, which
 // lets clients spoof forwarded IP headers and breaks express-rate-limit validation.
@@ -3865,14 +3917,10 @@ app.get("/api/listings/count", async (req, res) => {
 
 await loadFaceModels(); // ensures the face-api models are loaded once at startup
 
-const allowedOrigins = Array.from(new Set([...rawOrigins, ...devOrigins]));
-
 const io = new IOServer(server, {
   cors: {
     origin: function (origin, callback) {
-      if (!origin) return callback(null, true);
-      if (allowedOrigins.length === 0) return callback(null, true);
-      if (allowedOrigins.includes(origin)) return callback(null, true);
+      if (isAllowedOrigin(origin)) return callback(null, true);
       return callback(new Error("Origin not allowed"), false);
     },
     methods: ["GET", "POST"],
