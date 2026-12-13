@@ -20,6 +20,7 @@ const DepartmentSchema = new mongoose.Schema({
   name: { type: String, required: true, trim: true },
   slug: { type: String, trim: true, lowercase: true, index: true },
   faculty: { type: mongoose.Schema.Types.ObjectId, ref: "Faculty", required: true },
+  institution: { type: mongoose.Schema.Types.ObjectId, ref: "Institution", default: null, index: true },
   backgroundImage: { type: String, default: "" },
   subtitle: { type: String, default: "" },
   courses: { type: [String], default: [] },

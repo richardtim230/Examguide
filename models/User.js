@@ -161,6 +161,7 @@ const UserSchema = new Schema({
       "pq-uploader",
       "admin",
       "superadmin",
+      "department_admin",
       "codec"
     ],
     default: "student",
