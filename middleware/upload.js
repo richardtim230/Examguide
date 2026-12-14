@@ -51,16 +51,18 @@ function fileFilterForResources(req, file, cb) {
   const mimetype = (file.mimetype || "").toLowerCase();
   const extension = getExtension(file.originalname);
   const allowedDocumentTypes = new Set([
-    "application/pdf",
-    "application/epub+zip",
-    "application/msword",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    "application/pdf", "application/epub+zip", "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "text/plain", "text/csv", "application/rtf", "application/zip"
   ]);
   const isAudioByMime = mimetype.startsWith("audio/");
   const isVideoByMime = mimetype.startsWith("video/");
   const isAudioByExtension = AUDIO_EXTENSIONS.has(extension);
   const isVideoByExtension = VIDEO_EXTENSIONS.has(extension);
-  const isAllowedDocument = allowedDocumentTypes.has(mimetype);
+  const extraDocumentExtensions = new Set([".ppt", ".pptx", ".xls", ".xlsx", ".txt", ".csv", ".rtf", ".zip"]);
+  const isAllowedDocument = allowedDocumentTypes.has(mimetype) || extraDocumentExtensions.has(extension);
   const isAllowedImage = mimetype.startsWith("image/") && IMAGE_EXTENSIONS.has(extension);
   const isAudio = isAudioByMime || isAudioByExtension;
   const isVideo = isVideoByMime || isVideoByExtension;
