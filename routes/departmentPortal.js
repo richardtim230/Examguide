@@ -1,6 +1,4 @@
 import express from "express";
-import multer from "multer";
-import cloudinary from "cloudinary";
 import mongoose from "mongoose";
 import Department from "../models/Department.js";
 import Faculty from "../models/Faculty.js";
@@ -17,7 +15,6 @@ import { sendEmail } from "../services/emailService.js";
 import authMiddleware from "../middleware/auth.js";
 
 const router = express.Router();
-const departmentPastQuestionUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024, files: 50 }, fileFilter: (req, file, cb) => { const ok = ["application/pdf", "image/jpeg", "image/png", "image/gif", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"].includes(file.mimetype); cb(ok ? null : new Error("Only PDF, Word documents and JPG/PNG/GIF images are allowed"), ok); } });
 
 // Older departments were created before the portal's published flag existed.
 // Treat a missing flag as published, while continuing to hide departments
@@ -75,7 +72,7 @@ router.get("/resolve-host", async (req, res) => {
     const department = await Department.findOne({ slug, ...publicDepartmentFilter })
       .populate("faculty", "name")
       .populate("institution", "name abbreviation slug")
-      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses announcements published")
+      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses executives announcements published")
       .lean();
     if (!department) return res.status(404).json({ success: false, message: "No published department is configured for this subdomain" });
     department.domain = `${department.slug}.${BASE_DOMAIN}`;
@@ -128,7 +125,7 @@ router.get("/:slug", async (req, res) => {
     const department = await Department.findOne({ slug: slugify(req.params.slug), ...publicDepartmentFilter })
       .populate("faculty", "name")
       .populate("institution", "name abbreviation slug")
-      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses announcements published")
+      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses executives announcements published")
       .lean();
     if (!department) return res.status(404).json({ success: false, message: "Department website not found" });
     department.domain = `${department.slug}.${BASE_DOMAIN}`;
@@ -183,6 +180,15 @@ router.patch("/:slug/settings", requireAuth, async (req, res) => {
     if (!(await membership(req, department, ["department_admin", "editor"]))) return res.status(403).json({ success: false, message: "Insufficient department permissions" });
     const fields = ["subtitle", "description", "welcomeMessage", "logo", "backgroundImage", "accentColor", "contactEmail", "contactPhone", "website", "courses", "published"];
     for (const field of fields) if (Object.hasOwn(req.body, field)) department[field] = req.body[field];
+    if (Object.hasOwn(req.body, "executives")) {
+      if (!Array.isArray(req.body.executives) || req.body.executives.length > 30) return res.status(400).json({ success: false, message: "Executives must be a list of no more than 30 profiles" });
+      const allowed = ["name", "position", "email", "phone", "photo", "linkedin", "instagram", "facebook", "twitter", "tiktok", "website", "detail", "about"];
+      department.executives = req.body.executives.map(item => {
+        const profile = {}; for (const key of allowed) profile[key] = clean(item?.[key] || "").slice(0, key === "about" ? 3000 : 1000);
+        if (profile.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(profile.email)) throw new Error("An executive email address is invalid");
+        return profile;
+      }).filter(x => x.name || x.position || x.email || x.about || x.photo);
+    }
     if (req.body.name) {
       department.name = clean(req.body.name);
       const candidate = slugify(req.body.slug || req.body.name);
@@ -322,28 +328,6 @@ router.delete("/:slug/staff/:userId", requireAuth, async (req, res) => {
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
 });
 
-// Create a course in the department's public course catalogue.
-router.post("/:slug/courses", requireAuth, async (req, res) => {
-  try {
-    const department = await getDepartment(req.params.slug);
-    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
-    if (!(await membership(req, department, ["department_admin", "lecturer", "editor"]))) return res.status(403).json({ success: false, message: "Insufficient department permissions" });
-    const title = clean(req.body.title);
-    const code = clean(req.body.code).toUpperCase();
-    if (!title || !code) return res.status(400).json({ success: false, message: "Course title and course code are required" });
-    const existing = await Course.findOne({ departmentId: department._id, $or: [{ title: new RegExp(`^${title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") }, { slug: code.toLowerCase() }] });
-    if (existing) return res.status(409).json({ success: false, message: "A course with this title or code already exists in this department" });
-    const course = await Course.create({
-      title, slug: code.toLowerCase(), description: clean(req.body.description),
-      level: clean(req.body.level), semester: clean(req.body.semester),
-      academicYear: clean(req.body.academicYear), faculty: String(department.faculty || ""),
-      department: department.name, departmentId: department._id, visibility: "department",
-      published: req.body.published !== false, createdBy: req.user._id || req.user.id
-    });
-    res.status(201).json({ success: true, course });
-  } catch (error) { res.status(400).json({ success: false, message: error.message }); }
-});
-
 // Create/update/delete academic content metadata. Lecturers may manage resources; editors/admins may manage all types.
 router.post("/:slug/content", requireAuth, async (req, res) => {
   try {
@@ -385,29 +369,6 @@ router.delete("/:slug/content/:contentId", requireAuth, async (req, res) => {
     if (!result.deletedCount) return res.status(404).json({ success: false, message: "Content not found in this department" });
     res.json({ success: true, message: "Department content deleted" });
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
-});
-
-// Secure department-scoped past-question upload. Files are stored in Cloudinary and
-// the PastQuestion record is created with this departmentId in one operation.
-router.post("/:slug/past-questions/upload", requireAuth, departmentPastQuestionUpload.array("file", 50), async (req, res) => {
-  try {
-    const department = await getDepartment(req.params.slug);
-    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
-    if (!(await membership(req, department, ["department_admin", "lecturer", "editor"]))) return res.status(403).json({ success: false, message: "Insufficient department permissions" });
-    const course = clean(req.body.course), title = clean(req.body.title), year = Number(req.body.year), type = clean(req.body.type);
-    const files = req.files || [];
-    if (!course || !title || !Number.isInteger(year) || year < 1950 || year > 2100 || !["midterm", "final", "quiz"].includes(type) || !files.length) return res.status(400).json({ success: false, message: "Course, title, valid year, assessment type and at least one file are required" });
-    const fileUrl = [], mimetype = [];
-    for (const file of files) {
-      const resourceType = file.mimetype.startsWith("image/") ? "image" : "raw";
-      const uploaded = await new Promise((resolve, reject) => {
-        cloudinary.v2.uploader.upload_stream({ folder: `pastquestions/${department.slug}`, resource_type: resourceType }, (error, result) => error ? reject(error) : resolve(result)).end(file.buffer);
-      });
-      fileUrl.push(uploaded.secure_url); mimetype.push(file.mimetype);
-    }
-    const doc = await PastQuestion.create({ course, title, year, type, description: clean(req.body.description), fileUrl, mimetype, departmentId: department._id, uploadedBy: req.user._id || req.user.id });
-    res.status(201).json({ success: true, message: "Past question uploaded", pastQuestion: doc });
-  } catch (error) { res.status(400).json({ success: false, message: error.message || "Past-question upload failed" }); }
 });
 
 // Link an existing platform resource/note/past-question record to this department.
