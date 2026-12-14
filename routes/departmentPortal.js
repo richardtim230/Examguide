@@ -72,7 +72,7 @@ router.get("/resolve-host", async (req, res) => {
     const department = await Department.findOne({ slug, ...publicDepartmentFilter })
       .populate("faculty", "name")
       .populate("institution", "name abbreviation slug")
-      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses announcements published")
+      .select("name slug faculty institution subtitle description welcomeMessage executives logo backgroundImage accentColor contactEmail contactPhone website courses announcements published")
       .lean();
     if (!department) return res.status(404).json({ success: false, message: "No published department is configured for this subdomain" });
     department.domain = `${department.slug}.${BASE_DOMAIN}`;
@@ -125,7 +125,7 @@ router.get("/:slug", async (req, res) => {
     const department = await Department.findOne({ slug: slugify(req.params.slug), ...publicDepartmentFilter })
       .populate("faculty", "name")
       .populate("institution", "name abbreviation slug")
-      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses announcements published")
+      .select("name slug faculty institution subtitle description welcomeMessage executives logo backgroundImage accentColor contactEmail contactPhone website courses announcements published")
       .lean();
     if (!department) return res.status(404).json({ success: false, message: "Department website not found" });
     department.domain = `${department.slug}.${BASE_DOMAIN}`;
@@ -178,8 +178,25 @@ router.patch("/:slug/settings", requireAuth, async (req, res) => {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
     if (!(await membership(req, department, ["department_admin", "editor"]))) return res.status(403).json({ success: false, message: "Insufficient department permissions" });
-    const fields = ["subtitle", "description", "welcomeMessage", "logo", "backgroundImage", "accentColor", "contactEmail", "contactPhone", "website", "courses", "published"];
-    for (const field of fields) if (Object.hasOwn(req.body, field)) department[field] = req.body[field];
+    const fields = ["subtitle", "description", "welcomeMessage", "executives", "logo", "backgroundImage", "accentColor", "contactEmail", "contactPhone", "website", "courses", "published"];
+    for (const field of fields) if (Object.hasOwn(req.body, field)) {
+      if (field === "executives") {
+        if (!Array.isArray(req.body.executives)) return res.status(400).json({ success: false, message: "Executives must be an array" });
+        const invalid = req.body.executives.some(person => !person || typeof person !== "object" || !clean(person.name) || !clean(person.position));
+        if (invalid) return res.status(400).json({ success: false, message: "Every executive must have a name and position" });
+        department.executives = req.body.executives.map(person => ({
+          name: clean(person.name),
+          position: clean(person.position),
+          photo: clean(person.photo || person.image || person.photoUrl),
+          email: clean(person.email).toLowerCase(),
+          phone: clean(person.phone),
+          linkedin: clean(person.linkedin || person.linkedIn),
+          otherDetail: clean(person.otherDetail || person.department),
+          department: clean(person.department),
+          bio: clean(person.bio || person.about)
+        }));
+      } else department[field] = req.body[field];
+    }
     if (req.body.name) {
       department.name = clean(req.body.name);
       const candidate = slugify(req.body.slug || req.body.name);
