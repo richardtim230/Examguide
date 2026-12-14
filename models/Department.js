@@ -16,6 +16,18 @@ const DepartmentAnnouncementSchema = new mongoose.Schema({
   updatedAt: { type: Date, default: Date.now }
 });
 
+const DepartmentExecutiveSchema = new mongoose.Schema({
+  name: { type: String, required: true, trim: true, maxlength: 160 },
+  position: { type: String, required: true, trim: true, maxlength: 120 },
+  photo: { type: String, default: "", trim: true, maxlength: 2048 },
+  email: { type: String, default: "", trim: true, lowercase: true, maxlength: 254 },
+  phone: { type: String, default: "", trim: true, maxlength: 40 },
+  linkedin: { type: String, default: "", trim: true, maxlength: 2048 },
+  otherDetail: { type: String, default: "", trim: true, maxlength: 240 },
+  department: { type: String, default: "", trim: true, maxlength: 160 },
+  bio: { type: String, default: "", maxlength: 3000 }
+}, { _id: false });
+
 const DepartmentSchema = new mongoose.Schema({
   name: { type: String, required: true, trim: true },
   slug: { type: String, trim: true, lowercase: true, index: true },
@@ -26,6 +38,7 @@ const DepartmentSchema = new mongoose.Schema({
   courses: { type: [String], default: [] },
   description: { type: String, default: "" },
   welcomeMessage: { type: String, default: "" },
+  executives: { type: [DepartmentExecutiveSchema], default: [] },
   logo: { type: String, default: "" },
   accentColor: { type: String, default: "#5145e5" },
   contactEmail: { type: String, default: "" },
