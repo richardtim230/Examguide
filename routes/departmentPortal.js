@@ -13,6 +13,7 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { sendEmail } from "../services/emailService.js";
 import authMiddleware from "../middleware/auth.js";
+import { resourceUpload } from "../middleware/upload.js";
 
 const router = express.Router();
 
@@ -96,7 +97,7 @@ router.get("/resolve-host/content", async (req, res) => {
     const [items, exams, courses, resources, notes, pastQuestions] = await Promise.all([
       DepartmentContent.find(filter).sort({ createdAt: -1 }).limit(100).lean(),
       ExamSet.find({ departmentId: department._id }).select("title subject accessCode duration examType examCategory academicLevel createdAt").sort({ createdAt: -1 }).lean(),
-      Course.find({ departmentId: department._id, published: true }).select("title slug description level semester academicYear imageUrl cover createdAt").sort({ level: 1, semester: 1, title: 1 }).lean(),
+      Course.find({ departmentId: department._id, published: true }).select("title slug courseCode description level semester academicYear creditUnits topics imageUrl cover createdAt").sort({ level: 1, semester: 1, title: 1 }).lean(),
       Resource.find({ departmentId: department._id }).select("title description type course link fileId fileMime fileSize downloads createdAt").sort({ createdAt: -1 }).limit(100).lean(),
       LectureNote.find({ departmentId: department._id }).select("title course content author createdAt updatedAt").sort({ createdAt: -1 }).limit(100).lean(),
       PastQuestion.find({ departmentId: department._id }).select("course title year type description fileUrl mimetype createdAt").sort({ createdAt: -1 }).limit(100).lean()
@@ -146,7 +147,7 @@ router.get("/:slug/content", async (req, res) => {
     const [items, exams, courses, resources, notes, pastQuestions] = await Promise.all([
       DepartmentContent.find(filter).sort({ createdAt: -1 }).limit(100).lean(),
       ExamSet.find({ departmentId: department._id }).select("title subject accessCode duration examType examCategory academicLevel createdAt").sort({ createdAt: -1 }).lean(),
-      Course.find({ departmentId: department._id, published: true }).select("title slug description level semester academicYear imageUrl cover createdAt").sort({ level: 1, semester: 1, title: 1 }).lean(),
+      Course.find({ departmentId: department._id, published: true }).select("title slug courseCode description level semester academicYear creditUnits topics imageUrl cover createdAt").sort({ level: 1, semester: 1, title: 1 }).lean(),
       Resource.find({ departmentId: department._id }).select("title description type course link fileId fileMime fileSize downloads createdAt").sort({ createdAt: -1 }).limit(100).lean(),
       LectureNote.find({ departmentId: department._id }).select("title course content author createdAt updatedAt").sort({ createdAt: -1 }).limit(100).lean(),
       PastQuestion.find({ departmentId: department._id }).select("course title year type description fileUrl mimetype createdAt").sort({ createdAt: -1 }).limit(100).lean()
@@ -328,8 +329,42 @@ router.delete("/:slug/staff/:userId", requireAuth, async (req, res) => {
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
 });
 
+// Department-owned course catalogue. Every course is scoped by department, level, semester and session.
+router.get("/:slug/courses", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department))) return res.status(403).json({ success: false, message: "You are not assigned to this department" });
+    const courses = await Course.find({ departmentId: department._id }).sort({ level: 1, semester: 1, courseCode: 1, title: 1 }).lean();
+    res.json({ success: true, courses });
+  } catch (error) { res.status(500).json({ success: false, message: "Unable to load courses" }); }
+});
+router.post("/:slug/courses", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin", "editor"]))) return res.status(403).json({ success: false, message: "Only department admins and editors can manage courses" });
+    const courseCode = clean(req.body.courseCode).toUpperCase();
+    const title = clean(req.body.title);
+    if (!courseCode || !title) return res.status(400).json({ success: false, message: "Course code and title are required" });
+    let topics = req.body.topics || [];
+    if (typeof topics === "string") topics = JSON.parse(topics);
+    if (!Array.isArray(topics) || topics.length > 200) return res.status(400).json({ success: false, message: "Topics must be a list of up to 200 items" });
+    topics = topics.map((topic, index) => ({
+      title: clean(topic?.title).slice(0, 220), order: Number(topic?.order ?? index + 1),
+      description: clean(topic?.description).slice(0, 5000), content: String(topic?.content || "").slice(0, 50000),
+      objectives: Array.isArray(topic?.objectives) ? topic.objectives.map(x => clean(x).slice(0, 500)).filter(Boolean).slice(0, 30) : [],
+      resources: Array.isArray(topic?.resources) ? topic.resources.slice(0, 50).map(r => ({ title: clean(r?.title).slice(0, 220), type: clean(r?.type).slice(0, 40), url: clean(r?.url), description: clean(r?.description).slice(0, 2000) })) : []
+    })).filter(topic => topic.title);
+    const filter = { departmentId: department._id, courseCode, level: clean(req.body.level), semester: clean(req.body.semester), academicYear: clean(req.body.academicYear) };
+    const update = { ...filter, title, description: clean(req.body.description), creditUnits: Math.max(0, Math.min(12, Number(req.body.creditUnits) || 0)), topics, published: req.body.published !== false, visibility: "department", department: department.name, faculty: String(department.faculty || ""), createdBy: req.user._id || req.user.id };
+    const course = await Course.findOneAndUpdate(filter, { $set: update }, { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true });
+    res.status(201).json({ success: true, course });
+  } catch (error) { res.status(400).json({ success: false, message: error.message || "Unable to save course" }); }
+});
+
 // Create/update/delete academic content metadata. Lecturers may manage resources; editors/admins may manage all types.
-router.post("/:slug/content", requireAuth, async (req, res) => {
+router.post("/:slug/content", requireAuth, resourceUpload.single("file"), async (req, res) => {
   try {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
@@ -337,11 +372,15 @@ router.post("/:slug/content", requireAuth, async (req, res) => {
     const { type, title } = req.body;
     const allowedTypes = ["note", "resource", "video", "past_question", "link"];
     if (!allowedTypes.includes(type) || !clean(title)) return res.status(400).json({ success: false, message: "Valid content type and title are required" });
+    const file = req.file;
+    const uploadedUrl = file?.publicUrl || "";
     const item = await DepartmentContent.create({
       departmentId: department._id, type, title: clean(title), description: clean(req.body.description),
-      courseCode: clean(req.body.courseCode), level: clean(req.body.level), semester: clean(req.body.semester),
-      academicYear: clean(req.body.academicYear), url: clean(req.body.url), fileUrl: clean(req.body.fileUrl),
-      published: req.body.published === true, createdBy: req.user._id || req.user.id
+      courseCode: clean(req.body.courseCode), topic: clean(req.body.topic), level: clean(req.body.level), semester: clean(req.body.semester),
+      academicYear: clean(req.body.academicYear), url: clean(req.body.url), fileUrl: uploadedUrl || clean(req.body.fileUrl),
+      fileName: file?.originalname || "", fileMime: file?.mimetype || "", fileSize: file?.size || 0,
+      mediaType: file ? (file.mimetype.startsWith("video/") ? "video" : file.mimetype.startsWith("audio/") ? "audio" : file.mimetype.startsWith("image/") ? "image" : "document") : "link",
+      published: String(req.body.published).toLowerCase() === "true", createdBy: req.user._id || req.user.id
     });
     res.status(201).json({ success: true, content: item });
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
@@ -353,7 +392,7 @@ router.patch("/:slug/content/:contentId", requireAuth, async (req, res) => {
     if (!(await membership(req, department, ["department_admin", "lecturer", "editor"]))) return res.status(403).json({ success: false, message: "Insufficient department permissions" });
     const item = await DepartmentContent.findOne({ _id: req.params.contentId, departmentId: department._id });
     if (!item) return res.status(404).json({ success: false, message: "Content not found in this department" });
-    const fields = ["title", "description", "courseCode", "level", "semester", "academicYear", "url", "fileUrl", "published"];
+    const fields = ["title", "description", "courseCode", "topic", "level", "semester", "academicYear", "url", "fileUrl", "published"];
     for (const field of fields) if (Object.hasOwn(req.body, field)) item[field] = req.body[field];
     item.updatedBy = req.user._id || req.user.id;
     await item.save();
