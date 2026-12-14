@@ -17,15 +17,19 @@ const DepartmentAnnouncementSchema = new mongoose.Schema({
 });
 
 const DepartmentExecutiveSchema = new mongoose.Schema({
-  name: { type: String, required: true, trim: true, maxlength: 160 },
-  position: { type: String, required: true, trim: true, maxlength: 120 },
-  photo: { type: String, default: "", trim: true, maxlength: 2048 },
-  email: { type: String, default: "", trim: true, lowercase: true, maxlength: 254 },
-  phone: { type: String, default: "", trim: true, maxlength: 40 },
-  linkedin: { type: String, default: "", trim: true, maxlength: 2048 },
-  otherDetail: { type: String, default: "", trim: true, maxlength: 240 },
-  department: { type: String, default: "", trim: true, maxlength: 160 },
-  bio: { type: String, default: "", maxlength: 3000 }
+  name: { type: String, trim: true, maxlength: 120, default: "" },
+  position: { type: String, trim: true, maxlength: 120, default: "" },
+  email: { type: String, trim: true, lowercase: true, maxlength: 180, default: "" },
+  phone: { type: String, trim: true, maxlength: 50, default: "" },
+  photo: { type: String, trim: true, maxlength: 1000, default: "" },
+  linkedin: { type: String, trim: true, maxlength: 500, default: "" },
+  instagram: { type: String, trim: true, maxlength: 500, default: "" },
+  facebook: { type: String, trim: true, maxlength: 500, default: "" },
+  twitter: { type: String, trim: true, maxlength: 500, default: "" },
+  tiktok: { type: String, trim: true, maxlength: 500, default: "" },
+  website: { type: String, trim: true, maxlength: 500, default: "" },
+  detail: { type: String, trim: true, maxlength: 180, default: "" },
+  about: { type: String, trim: true, maxlength: 3000, default: "" }
 }, { _id: false });
 
 const DepartmentSchema = new mongoose.Schema({
@@ -36,9 +40,9 @@ const DepartmentSchema = new mongoose.Schema({
   backgroundImage: { type: String, default: "" },
   subtitle: { type: String, default: "" },
   courses: { type: [String], default: [] },
+  executives: { type: [DepartmentExecutiveSchema], default: [] },
   description: { type: String, default: "" },
   welcomeMessage: { type: String, default: "" },
-  executives: { type: [DepartmentExecutiveSchema], default: [] },
   logo: { type: String, default: "" },
   accentColor: { type: String, default: "#5145e5" },
   contactEmail: { type: String, default: "" },
