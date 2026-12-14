@@ -6,8 +6,26 @@ import mongoose from "mongoose";
 
 const { Schema } = mongoose;
 
+const TopicResourceSchema = new Schema({
+  title: { type: String, trim: true, maxlength: 220, default: "" },
+  type: { type: String, trim: true, maxlength: 40, default: "link" },
+  url: { type: String, default: "" },
+  description: { type: String, maxlength: 2000, default: "" }
+}, { _id: true });
+const CourseTopicSchema = new Schema({
+  title: { type: String, required: true, trim: true, maxlength: 220 },
+  order: { type: Number, default: 1 },
+  description: { type: String, maxlength: 5000, default: "" },
+  content: { type: String, maxlength: 50000, default: "" },
+  objectives: [{ type: String, maxlength: 500 }],
+  resources: { type: [TopicResourceSchema], default: [] }
+}, { _id: true });
+
 const CourseSchema = new Schema({
   title: { type: String, required: true, trim: true, index: true },
+  courseCode: { type: String, trim: true, uppercase: true, default: "", index: true },
+  creditUnits: { type: Number, min: 0, max: 12, default: 0 },
+  topics: { type: [CourseTopicSchema], default: [] },
   slug: { type: String, trim: true, index: true },
   description: { type: String, default: "" },
   level: { type: String, default: "" }, // e.g. "100 Level", "200 Level"
@@ -36,6 +54,7 @@ const CourseSchema = new Schema({
 
 // Optional: add text index for search
 CourseSchema.index({ title: "text", description: "text", tags: "text" });
+CourseSchema.index({ departmentId: 1, courseCode: 1, level: 1, semester: 1, academicYear: 1 });
 
 const Course = mongoose.models.Course || mongoose.model("Course", CourseSchema);
 export default Course;
