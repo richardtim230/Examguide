@@ -10,11 +10,18 @@ const TopicResourceSchema = new Schema({
   title: { type: String, trim: true, maxlength: 220, default: "" },
   type: { type: String, trim: true, maxlength: 40, default: "link" },
   url: { type: String, default: "" },
-  description: { type: String, maxlength: 2000, default: "" }
+  description: { type: String, maxlength: 2000, default: "" },
+  contentId: { type: Schema.Types.ObjectId, default: null },
+  fileUrl: { type: String, default: "" },
+  fileName: { type: String, default: "" },
+  fileMime: { type: String, default: "" },
+  fileSize: { type: Number, default: 0 },
+  mediaType: { type: String, enum: ["link", "document", "image", "audio", "video"], default: "link" }
 }, { _id: true });
 const CourseTopicSchema = new Schema({
   title: { type: String, required: true, trim: true, maxlength: 220 },
   order: { type: Number, default: 1 },
+  duration: { type: String, maxlength: 100, default: "" },
   description: { type: String, maxlength: 5000, default: "" },
   content: { type: String, maxlength: 50000, default: "" },
   objectives: [{ type: String, maxlength: 500 }],

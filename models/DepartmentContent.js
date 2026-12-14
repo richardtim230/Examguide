@@ -2,10 +2,11 @@ import mongoose from "mongoose";
 
 const DepartmentContentSchema = new mongoose.Schema({
   departmentId: { type: mongoose.Schema.Types.ObjectId, ref: "Department", required: true, index: true },
-  type: { type: String, enum: ["note", "resource", "video", "past_question", "link"], required: true, index: true },
+  type: { type: String, enum: ["note", "resource", "video", "audio", "image", "past_question", "link"], required: true, index: true },
   title: { type: String, required: true, trim: true, maxlength: 220 },
   description: { type: String, default: "", maxlength: 12000 },
   courseCode: { type: String, default: "", trim: true, index: true },
+  courseId: { type: mongoose.Schema.Types.ObjectId, ref: "Course", default: null, index: true },
   topic: { type: String, default: "", trim: true },
   level: { type: String, default: "", trim: true },
   semester: { type: String, default: "", trim: true },
