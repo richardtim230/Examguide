@@ -14,6 +14,8 @@ import crypto from "crypto";
 import { sendEmail } from "../services/emailService.js";
 import authMiddleware from "../middleware/auth.js";
 import { resourceUpload } from "../middleware/upload.js";
+import { DepartmentWallet, DepartmentWalletTransaction } from "../models/DepartmentWallet.js";
+import { WalletTransaction } from "./wallet.js";
 
 const router = express.Router();
 
@@ -211,9 +213,9 @@ router.patch("/:slug/settings", requireAuth, async (req, res) => {
 // Search staff accounts by public username or student/user ID only. Email and MongoDB IDs are intentionally excluded.
 router.get("/:slug/staff/search", requireAuth, async (req, res) => {
   try {
-    if (!globalAdmin(req.user)) return res.status(403).json({ success: false, message: "Only platform administrators can search staff accounts" });
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can manage staff" });
     const q = clean(req.query.q);
     if (q.length < 2) return res.json({ success: true, users: [] });
     const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -231,9 +233,9 @@ router.get("/:slug/staff/search", requireAuth, async (req, res) => {
 router.post("/:slug/staff/invite", requireAuth, async (req, res) => {
   let createdUser = null;
   try {
-    if (!globalAdmin(req.user)) return res.status(403).json({ success: false, message: "Only platform administrators can invite department staff" });
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can invite staff" });
     const role = clean(req.body.role);
     if (!["department_admin", "lecturer", "editor"].includes(role)) return res.status(400).json({ success: false, message: "Choose a valid department role" });
     let user;
@@ -314,19 +316,144 @@ router.post("/:slug/staff/accept", async (req, res) => {
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
 });
 
-// Assign / update department staff. Only global administrators can grant access.
-router.post("/:slug/staff", requireAuth, async (req, res) => {
-  return res.status(410).json({ success: false, message: "Direct staff assignment is disabled. Use the email invitation workflow so the user can verify and accept access." });
+// Department administrators can update roles and remove staff within their own department.
+router.patch("/:slug/staff/:userId", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can update staff roles" });
+    const role = clean(req.body.role);
+    if (!["department_admin", "lecturer", "editor"].includes(role)) return res.status(400).json({ success: false, message: "Choose a valid department role" });
+    const member = department.staff.find(item => String(item.user) === String(req.params.userId));
+    if (!member) return res.status(404).json({ success: false, message: "Staff member not found in this department" });
+    if (String(member.user) === idOf(req.user) && role !== "department_admin") return res.status(400).json({ success: false, message: "You cannot remove your own department administrator role" });
+    member.role = role;
+    await department.save();
+    await department.populate("staff.user", "fullname username studentId email role active status");
+    res.json({ success: true, staff: department.staff });
+  } catch (error) { res.status(400).json({ success: false, message: error.message }); }
 });
 router.delete("/:slug/staff/:userId", requireAuth, async (req, res) => {
   try {
-    if (!globalAdmin(req.user)) return res.status(403).json({ success: false, message: "Only platform administrators can remove department staff" });
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can remove staff" });
+    if (String(req.params.userId) === idOf(req.user)) return res.status(400).json({ success: false, message: "You cannot remove your own department access" });
+    const target = department.staff.find(item => String(item.user) === String(req.params.userId));
+    if (!target) return res.status(404).json({ success: false, message: "Staff member not found in this department" });
+    if (target.role === "department_admin" && department.staff.filter(item => item.role === "department_admin").length <= 1) return res.status(400).json({ success: false, message: "Assign another department administrator before removing the last administrator" });
     department.staff = department.staff.filter(item => String(item.user) !== String(req.params.userId));
     await department.save();
+    await department.populate("staff.user", "fullname username studentId email role active status");
     res.json({ success: true, staff: department.staff });
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
+});
+
+// Department finance: a separate point wallet, funded through the platform Paystack account.
+const financeRate = Math.max(0.01, Number(process.env.WALLET_POINT_RATE || 1));
+const financeMin = Math.max(100, Number(process.env.WALLET_MIN_FUNDING_NAIRA || 100));
+const financeMax = Math.max(financeMin, Number(process.env.WALLET_MAX_FUNDING_NAIRA || 5000000));
+const financeRef = prefix => `${prefix}-${Date.now()}-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
+async function paystackDepartmentRequest(path, options = {}) {
+  const secret = process.env.PAYSTACK_SECRET_KEY;
+  if (!secret) throw new Error("Payment processing is not configured on the server.");
+  const response = await fetch(`https://api.paystack.co${path}`, { ...options, headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", ...(options.headers || {}) } });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || !body.status) { const error = new Error(body.message || "Paystack request failed"); error.status = response.status || 502; throw error; }
+  return body.data;
+}
+async function getDepartmentWallet(departmentId) {
+  return DepartmentWallet.findOneAndUpdate({ department: departmentId }, { $setOnInsert: { department: departmentId } }, { new: true, upsert: true, setDefaultsOnInsert: true });
+}
+router.get("/:slug/finance", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can view financial records" });
+    const wallet = await getDepartmentWallet(department._id);
+    const page = Math.max(1, Number.parseInt(req.query.page || "1", 10));
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit || "30", 10)));
+    const [transactions, transactionCount, funded, students, courses, exams, examActivity, attributedEarnings, earningsCount, departmentUsers] = await Promise.all([
+      DepartmentWalletTransaction.find({ department: department._id }).populate("initiatedBy", "fullname username").populate("recipient", "fullname username studentId").sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      DepartmentWalletTransaction.countDocuments({ department: department._id }),
+      DepartmentWalletTransaction.aggregate([{ $match: { department: department._id, type: "funding", status: "successful" } }, { $group: { _id: null, total: { $sum: "$amountNaira" } } }]),
+      User.countDocuments({ department: department._id, userType: "student" }),
+      Course.countDocuments({ departmentId: department._id }),
+      ExamSet.countDocuments({ departmentId: department._id }),
+      ExamSet.aggregate([{ $match: { departmentId: department._id } }, { $group: { _id: null, attempts: { $sum: { $ifNull: ["$attemptSummary.attempts", 0] } } } }]),
+      WalletTransaction.aggregate([{ $match: { status: "successful", "metadata.departmentId": String(department._id) } }, { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } }]),
+      WalletTransaction.countDocuments({ status: "successful", "metadata.departmentId": String(department._id) }),
+      User.find({ $or: [{ department: department._id }, { _id: { $in: (department.staff || []).map(item => item.user) } }] }).select("_id").lean()
+    ]);
+    const withdrawalModel = mongoose.models.WalletWithdrawal;
+    const withdrawals = withdrawalModel ? await withdrawalModel.find({ user: { $in: departmentUsers.map(user => user._id) } }).populate("user", "fullname username").sort({ createdAt: -1 }).limit(20).lean() : [];
+    const withdrawalTotal = withdrawals.filter(item => ["paid", "processing", "pending"].includes(item.status)).reduce((sum, item) => sum + Number(item.amount || 0), 0);
+    res.json({ success: true, wallet, stats: { balancePoints: Number(wallet.balancePoints || 0), totalFundedNaira: Number(funded[0]?.total || 0), students, courses, examinations: exams, examAttempts: Number(examActivity[0]?.attempts || 0), attributedCreatorEarningsNaira: Number(attributedEarnings[0]?.total || 0), attributedCreatorEarningTransactions: earningsCount, staffWithdrawalsNaira: withdrawalTotal, staffWithdrawalRequests: withdrawals.length }, transactions, withdrawals, pagination: { page, limit, total: transactionCount } });
+  } catch (error) { res.status(500).json({ success: false, message: error.message || "Unable to load department finance" }); }
+});
+router.post("/:slug/finance/fund/initialize", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can fund this wallet" });
+    const amount = Math.round(Number(req.body.amount) * 100) / 100;
+    if (!Number.isFinite(amount) || amount < financeMin || amount > financeMax) return res.status(400).json({ success: false, message: `Funding amount must be between ₦${financeMin.toLocaleString()} and ₦${financeMax.toLocaleString()}` });
+    const user = await User.findById(idOf(req.user)).select("email fullname username");
+    if (!user?.email) return res.status(400).json({ success: false, message: "Your staff account must have an email address to fund the department wallet" });
+    const wallet = await getDepartmentWallet(department._id);
+    const reference = financeRef("DEPT-FUND");
+    const tx = await DepartmentWalletTransaction.create({ department: department._id, wallet: wallet._id, type: "funding", direction: "credit", amountNaira: amount, points: Math.floor(amount * financeRate), reference, initiatedBy: user._id, status: "pending", description: `Department wallet funding — ${department.name}` });
+    try {
+      const payment = await paystackDepartmentRequest("/transaction/initialize", { method: "POST", body: JSON.stringify({ email: user.email, amount: Math.round(amount * 100), currency: "NGN", reference, callback_url: `${(process.env.FRONTEND_ORIGIN || "https://examguard.com.ng").replace(/\/$/, "")}/admin?department=${encodeURIComponent(department.slug)}&finance=verify&reference=${encodeURIComponent(reference)}`, metadata: { purpose: "department_wallet_funding", departmentId: String(department._id), departmentWalletId: String(wallet._id), departmentWalletTransactionId: String(tx._id), initiatedBy: String(user._id) } }) });
+      tx.metadata = { accessCode: payment.access_code }; await tx.save();
+      res.json({ success: true, reference, authorization_url: payment.authorization_url, authorizationUrl: payment.authorization_url, access_code: payment.access_code, amount, points: tx.points });
+    } catch (error) { tx.status = "failed"; tx.metadata = { initializationError: error.message }; await tx.save(); throw error; }
+  } catch (error) { res.status(error.status || 500).json({ success: false, message: error.message || "Unable to initialize department funding" }); }
+});
+router.post("/:slug/finance/fund/verify", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can verify funding" });
+    const reference = clean(req.body.reference);
+    const tx = await DepartmentWalletTransaction.findOne({ department: department._id, reference, type: "funding" });
+    if (!tx) return res.status(404).json({ success: false, message: "Department funding transaction not found" });
+    if (tx.status === "successful") return res.json({ success: true, alreadyProcessed: true, wallet: await getDepartmentWallet(department._id), transaction: tx });
+    const verified = await paystackDepartmentRequest(`/transaction/verify/${encodeURIComponent(reference)}`);
+    if (verified.status !== "success" || Math.round(Number(verified.amount)) !== Math.round(Number(tx.amountNaira) * 100) || String(verified.currency).toUpperCase() !== "NGN" || String(verified.metadata?.departmentId) !== String(department._id)) return res.status(400).json({ success: false, message: "Payment could not be verified against this department funding request" });
+    const session = await mongoose.startSession();
+    try { await session.withTransaction(async () => { const fresh = await DepartmentWalletTransaction.findOne({ _id: tx._id, status: "pending" }).session(session); if (!fresh) return; const wallet = await DepartmentWallet.findById(fresh.wallet).session(session); if (!wallet) throw new Error("Department wallet not found"); wallet.balancePoints += fresh.points; wallet.totalFundedNaira += fresh.amountNaira; wallet.totalPointsIssued += fresh.points; await wallet.save({ session }); fresh.status = "successful"; fresh.completedAt = new Date(); fresh.metadata = { ...(fresh.metadata || {}), paystackTransactionId: verified.id, channel: verified.channel }; await fresh.save({ session }); }); } finally { await session.endSession(); }
+    res.json({ success: true, message: "Department wallet funded successfully", wallet: await getDepartmentWallet(department._id), transaction: await DepartmentWalletTransaction.findById(tx._id) });
+  } catch (error) { res.status(error.status || 500).json({ success: false, message: error.message || "Unable to verify department funding" }); }
+});
+router.post("/:slug/finance/transfer", requireAuth, async (req, res) => {
+  const session = await mongoose.startSession();
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can transfer credit points" });
+    const points = Math.floor(Number(req.body.points));
+    const key = clean(req.body.userId);
+    if (!Number.isSafeInteger(points) || points <= 0 || points > 10000000 || !key) return res.status(400).json({ success: false, message: "Enter a valid recipient username/User ID and positive whole-number credit points" });
+    const recipient = await User.findOne({ $or: [{ username: key }, { studentId: key }] }).select("_id fullname username studentId department userType active status");
+    if (!recipient) return res.status(404).json({ success: false, message: "Recipient account not found" });
+    if (recipient.active === false || recipient.status === "banned") return res.status(400).json({ success: false, message: "This recipient account is not active" });
+    const departmentMatch = String(recipient.department?._id || recipient.department || "") === String(department._id);
+    const staffMatch = (department.staff || []).some(item => String(item.user) === String(recipient._id));
+    if (!departmentMatch && !staffMatch) return res.status(403).json({ success: false, message: "This user is not verified as belonging to this department" });
+    await session.withTransaction(async () => {
+      const wallet = await DepartmentWallet.findOne({ department: department._id }).session(session);
+      if (!wallet || wallet.balancePoints < points) { const err = new Error("Insufficient department credit-point balance"); err.status = 402; throw err; }
+      wallet.balancePoints -= points; wallet.totalPointsTransferred += points; await wallet.save({ session });
+      const currentRecipient = await User.findById(recipient._id).session(session).select("department");
+      const stillInDepartment = String(currentRecipient?.department?._id || currentRecipient?.department || "") === String(department._id) || (department.staff || []).some(item => String(item.user) === String(recipient._id));
+      if (!stillInDepartment) throw new Error("Recipient department membership changed. Refresh and try again.");
+      await User.updateOne({ _id: recipient._id }, { $inc: { creditPoints: points } }, { session });
+      await DepartmentWalletTransaction.create([{ department: department._id, wallet: wallet._id, type: "credit_transfer", direction: "debit", points, reference: financeRef("DEPT-TRANSFER"), initiatedBy: idOf(req.user), recipient: recipient._id, status: "successful", completedAt: new Date(), description: `Credit points transferred to ${recipient.fullname || recipient.username}`, metadata: { recipientUsername: recipient.username, recipientUserId: recipient.studentId || recipient.username } }], { session });
+    });
+    res.json({ success: true, message: `${points.toLocaleString()} credit points transferred to ${recipient.fullname || recipient.username}`, wallet: await DepartmentWallet.findOne({ department: department._id }), recipient: { fullname: recipient.fullname, username: recipient.username, studentId: recipient.studentId } });
+  } catch (error) { res.status(error.status || 500).json({ success: false, message: error.message || "Unable to transfer credit points" }); }
+  finally { await session.endSession(); }
 });
 
 // Department-owned course catalogue. Every course is scoped by department, level, semester and session.

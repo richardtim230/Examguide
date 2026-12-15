@@ -665,6 +665,38 @@ router.post("/webhook", async (req, res) => {
       return res.sendStatus(200);
     }
 
+    // Department wallet checkout funding shares the same verified Paystack webhook.
+    // It is kept in a separate ledger and never credits a staff member's personal wallet.
+    const { DepartmentWallet, DepartmentWalletTransaction } = await import("../models/DepartmentWallet.js");
+    const departmentFunding = await DepartmentWalletTransaction.findOne({ reference, type: "funding" });
+    if (departmentFunding) {
+      try {
+        const verified = await paystackRequest(`/transaction/verify/${encodeURIComponent(reference)}`);
+        if (verified.status !== "success" || Math.round(Number(verified.amount)) !== Math.round(Number(departmentFunding.amountNaira) * 100) || String(verified.currency).toUpperCase() !== "NGN" || String(verified.metadata?.departmentId) !== String(departmentFunding.department)) return res.sendStatus(200);
+        const session = await mongoose.startSession();
+        try {
+          await session.withTransaction(async () => {
+            const fresh = await DepartmentWalletTransaction.findOne({ _id: departmentFunding._id, status: "pending" }).session(session);
+            if (!fresh) return;
+            const wallet = await DepartmentWallet.findById(fresh.wallet).session(session);
+            if (!wallet) throw new Error("Department wallet not found for verified funding");
+            wallet.balancePoints = Number(wallet.balancePoints || 0) + Number(fresh.points || 0);
+            wallet.totalFundedNaira = Number(wallet.totalFundedNaira || 0) + Number(fresh.amountNaira || 0);
+            wallet.totalPointsIssued = Number(wallet.totalPointsIssued || 0) + Number(fresh.points || 0);
+            await wallet.save({ session });
+            fresh.status = "successful";
+            fresh.completedAt = new Date();
+            fresh.metadata = { ...(fresh.metadata || {}), paystackTransactionId: verified.id, channel: verified.channel, verifiedBy: "paystack_webhook" };
+            await fresh.save({ session });
+          });
+        } finally { await session.endSession(); }
+      } catch (error) {
+        console.error("[Wallet] department funding webhook processing error:", error);
+        return res.sendStatus(500);
+      }
+      return res.sendStatus(200);
+    }
+
     // Paystack DVA transfers are identified by the dedicated_nuban channel.
     const eventChannel = String(eventData.authorization?.channel || "").toLowerCase();
     if (eventChannel !== "dedicated_nuban") return res.sendStatus(200);

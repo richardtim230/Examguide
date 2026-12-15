@@ -85,7 +85,7 @@ const MOCK_CREATOR_TASK_POINT_REWARD = 16;
  *
  * Returns the updated creator when successful, otherwise null.
  */
-async function creditCreatorTaskPoints(creatorId) {
+async function creditCreatorTaskPoints(creatorId, departmentId = null) {
   if (!creatorId) {
     console.warn("Cannot award mock creator: creatorId is missing.");
     return null;
@@ -116,6 +116,7 @@ async function creditCreatorTaskPoints(creatorId) {
       null,
       {
         source: "mock_test_creator_reward",
+        departmentId: departmentId ? String(departmentId) : null,
         taskPoints: MOCK_CREATOR_TASK_POINT_REWARD,
         pointValueNaira: TASK_POINT_VALUE_NAIRA
       }
@@ -366,7 +367,7 @@ router.post(
         const creatorId = examSet.createdBy;
 
         if (creatorId) {
-          creditedCreator = await creditCreatorTaskPoints(creatorId);
+          creditedCreator = await creditCreatorTaskPoints(creatorId, examSet.departmentId);
         }
 
         if (!creditedCreator) {
@@ -473,7 +474,7 @@ router.post(
 
       // Credit the exam creator using User only.
       const creatorId = examSet.createdBy;
-      const creditedCreator = await creditCreatorTaskPoints(creatorId);
+      const creditedCreator = await creditCreatorTaskPoints(creatorId, examSet.departmentId);
 
       const response = {
         message: `Exam access granted. ${cost} credit points deducted. The mock creator received ${MOCK_CREATOR_TASK_POINT_REWARD} task points.`,
