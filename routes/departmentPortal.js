@@ -235,6 +235,11 @@ router.get("/:slug/dashboard", requireAuth, async (req, res) => {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
     await department.populate("staff.user", "fullname username studentId email role active status");
+    // The public department website populates this reference, but the admin
+    // dashboard previously returned only the Institution ObjectId. Populate
+    // it here so the admin agreement, sidebar and PDF certificate can display
+    // the actual institution name as well.
+    await department.populate("institution", "name abbreviation slug");
     if (!(await membership(req, department))) return res.status(403).json({ success: false, message: "You are not assigned to this department" });
     const [contentCount, examCount, courseCount] = await Promise.all([
       DepartmentContent.countDocuments({ departmentId: department._id }),
