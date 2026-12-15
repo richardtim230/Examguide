@@ -466,16 +466,35 @@ router.post("/:slug/finance/dedicated-account", requireAuth, async (req, res) =>
     return res.status(201).json({success:true,account:publicDepartmentDedicatedAccount(account),message:"The department dedicated bank account is ready."});
   } catch(error) { if(lockAcquired) await DepartmentWallet.updateOne({department:(await getDepartment(req.params.slug))?._id},{$unset:{dedicatedAccountCreationLockUntil:""}}).catch(()=>{}); return res.status(error.status||502).json({success:false,message:error.message||"Unable to create department dedicated account"}); }
 });
-router.post("/:slug/finance/payout-account", requireAuth, async (req,res)=>{
+async function resolveDepartmentPayoutAccount(req, department) {
+  const accountNumber=clean(req.body.accountNumber).replace(/\D/g,""); const bankCode=clean(req.body.bankCode);
+  if(!/^\d{10}$/.test(accountNumber)||!bankCode) throw Object.assign(new Error("A valid 10-digit account number and bank are required"),{status:400});
+  const resolved=await paystackDepartmentRequest(`/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`);
+  if(!resolved.account_name) throw Object.assign(new Error("Paystack could not verify this bank account"),{status:400});
+  return {bankCode,bankName:clean(req.body.bankName)||bankCode,accountNumber,accountName:String(resolved.account_name).trim()};
+}
+// Verification is deliberately separate from saving: the admin must confirm the returned name.
+router.post("/:slug/finance/payout-account/verify", requireAuth, async (req,res)=>{
   try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!(await membership(req,department,["department_admin"])))return res.status(403).json({success:false,message:"Only department administrators can update payout details"});
-    const accountNumber=clean(req.body.accountNumber).replace(/\D/g,""); const bankCode=clean(req.body.bankCode); if(!/^\d{10}$/.test(accountNumber)||!bankCode)return res.status(400).json({success:false,message:"A valid 10-digit account number and bank code are required"});
-    const resolved=await paystackDepartmentRequest(`/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`); if(!resolved.account_name)return res.status(400).json({success:false,message:"Paystack could not verify this bank account"});
-    const wallet=await getDepartmentWallet(department._id); wallet.payoutAccount={bankCode,bankName:clean(req.body.bankName)||bankCode,accountNumber,accountName:resolved.account_name,verified:true,verifiedAt:new Date(),updatedAt:new Date()}; await wallet.save(); return res.json({success:true,payoutAccount:wallet.payoutAccount});
+    const verified=await resolveDepartmentPayoutAccount(req,department); return res.json({success:true,accountName:verified.accountName,bankName:verified.bankName,accountNumberLast4:verified.accountNumber.slice(-4)});
   } catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to verify payout account"});}
+});
+router.post("/:slug/finance/payout-account/save", requireAuth, async (req,res)=>{
+  try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!(await membership(req,department,["department_admin"])))return res.status(403).json({success:false,message:"Only department administrators can update payout details"});
+    if(req.body?.confirm!==true || !clean(req.body.confirmedAccountName)) return res.status(400).json({success:false,message:"Please confirm the verified account name before saving."});
+    const verified=await resolveDepartmentPayoutAccount(req,department); if(verified.accountName.toLowerCase()!==clean(req.body.confirmedAccountName).toLowerCase())return res.status(409).json({success:false,message:"The verified account name has changed. Please verify it again."});
+    const wallet=await getDepartmentWallet(department._id); wallet.payoutAccount={...verified,verified:true,verifiedAt:new Date(),updatedAt:new Date()}; await wallet.save(); return res.json({success:true,payoutAccount:wallet.payoutAccount,message:"Department payout account saved."});
+  } catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to save payout account"});}
+});
+// Legacy endpoint now verifies only; it no longer saves without explicit confirmation.
+router.post("/:slug/finance/payout-account", requireAuth, async (req,res)=>{
+  try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!(await membership(req,department,["department_admin"])))return res.status(403).json({success:false,message:"Only department administrators can update payout details"}); const verified=await resolveDepartmentPayoutAccount(req,department); return res.json({success:true,accountName:verified.accountName,requiresConfirmation:true,message:"Account verified. Confirm the account name before saving."}); }
+  catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to verify payout account"});}
 });
 router.post("/:slug/finance/withdraw", requireAuth, async(req,res)=>{
   const session=await mongoose.startSession(); try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!(await membership(req,department,["department_admin"])))return res.status(403).json({success:false,message:"Only department administrators can request withdrawals"});
     const amount=Math.round(Number(req.body.amount)*100)/100; const min=Math.max(500,Number(process.env.WALLET_MIN_WITHDRAWAL_NAIRA||500)); if(!Number.isFinite(amount)||amount<min)return res.status(400).json({success:false,message:`Minimum withdrawal is ₦${min.toLocaleString()}`});
+    const earnedRows=await DepartmentWalletTransaction.aggregate([{ $match:{department:department._id,type:"staff_earning",status:"successful"} },{ $group:{_id:null,total:{$sum:"$amountNaira"}} }]); const totalEarned=Number(earnedRows[0]?.total||0); if(amount>totalEarned)return res.status(400).json({success:false,message:`Withdrawal cannot exceed total earned income of ₦${totalEarned.toLocaleString("en-NG")}.`});
     let withdrawal; await session.withTransaction(async()=>{const wallet=await DepartmentWallet.findOne({department:department._id}).session(session); if(!wallet?.payoutAccount?.verified)return Object.assign(new Error("Verify the department payout bank account before requesting a withdrawal."),{status:400}); if(Number(wallet.withdrawableBalanceNaira||0)<amount)return Object.assign(new Error("Insufficient department withdrawable balance."),{status:402}); wallet.withdrawableBalanceNaira=Math.round((wallet.withdrawableBalanceNaira-amount)*100)/100; await wallet.save({session}); const reference=financeRef("DEPT-WD"); [withdrawal]=await DepartmentWalletWithdrawal.create([{department:department._id,wallet:wallet._id,amount,status:"pending",reference,payoutAccount:wallet.payoutAccount,requestedBy:idOf(req.user)}],{session}); await DepartmentWalletTransaction.create([{department:department._id,wallet:wallet._id,type:"withdrawal",direction:"debit",amountNaira:amount,points:0,reference,status:"pending",initiatedBy:idOf(req.user),description:"Department withdrawal request",metadata:{withdrawalId:String(withdrawal._id)}}],{session}); });
     return res.status(201).json({success:true,message:"Department withdrawal request submitted.",withdrawal});
   }catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to submit withdrawal request"});}finally{await session.endSession();}
