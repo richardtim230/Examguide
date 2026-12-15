@@ -31,6 +31,9 @@ import express from "express";
 import mongoose from "mongoose";
 import crypto from "crypto";
 import User from "../models/User.js";
+import Department from "../models/Department.js";
+import { DepartmentWallet, DepartmentWalletTransaction } from "../models/DepartmentWallet.js";
+import Resources from "../models/Resources.js";
 import authMiddleware from "../middleware/auth.js";
 import { sendUserTransactionEmail } from "../services/emailService.js";
 import { sendNotificationToUser } from "../services/notificationService.js";
@@ -107,7 +110,7 @@ const transactionSchema = new mongoose.Schema({
     type: String,
     enum: [
       "funding", "points_purchase", "earned_cash_credit",
-      "withdrawal", "withdrawal_reversal", "adjustment"
+      "withdrawal", "withdrawal_reversal", "adjustment", "department_earning_redirect"
     ],
     required: true
   },
@@ -437,28 +440,14 @@ async function migrateLegacyTaskPointsToCash(userId, taskPoints) {
         const amount = naira(convertiblePoints * TASK_POINT_VALUE_NAIRA);
 
         if (amount > 0) {
-          wallet.earnedCashBalance = naira(wallet.earnedCashBalance + amount);
-          wallet.totalEarned = naira(wallet.totalEarned + amount);
-
-          await WalletTransaction.create([{
-            user: userId,
-            wallet: wallet._id,
-            type: "earned_cash_credit",
-            direction: "credit",
-            amount,
-            status: "successful",
-            reference,
-            balanceType: "earned_cash",
-            description: "Conversion of existing approved task points",
-            completedAt: new Date(),
-            metadata: {
-              source: "legacy_task_points_migration",
-              taskPoints: convertiblePoints,
-              protectedReferralPoints,
-              pointValueNaira: TASK_POINT_VALUE_NAIRA
-            }
-          }], { session });
-          migrationEmail = { amount, reference, description: "Conversion of existing approved task points" };
+          const migrationMetadata = { source: "legacy_task_points_migration", taskPoints: convertiblePoints, protectedReferralPoints, pointValueNaira: TASK_POINT_VALUE_NAIRA };
+          const redirected = await redirectAssignedStaffEarningInSession(userId, amount, "Conversion of existing approved task points", reference, migrationMetadata, session);
+          if (!redirected?.redirected) {
+            wallet.earnedCashBalance = naira(wallet.earnedCashBalance + amount);
+            wallet.totalEarned = naira(wallet.totalEarned + amount);
+            await WalletTransaction.create([{ user: userId, wallet: wallet._id, type: "earned_cash_credit", direction: "credit", amount, status: "successful", reference, balanceType: "earned_cash", description: "Conversion of existing approved task points", completedAt: new Date(), metadata: migrationMetadata }], { session });
+            migrationEmail = { amount, reference, description: "Conversion of existing approved task points" };
+          }
         }
       }
 
@@ -716,6 +705,32 @@ router.post("/webhook", async (req, res) => {
         (verifiedChannel && verifiedChannel !== "dedicated_nuban")) {
       console.warn("[Wallet][DVA] Transfer failed verification checks", { reference, status: verified.status, verifiedReference, amountKobo, currency: verified.currency, verifiedChannel });
       return res.sendStatus(200);
+    }
+
+    // Department dedicated accounts are checked before personal student wallets.
+    let departmentWallet = null;
+    if (receiverNumber) departmentWallet = await DepartmentWallet.findOne({ "dedicatedAccount.accountNumber": receiverNumber, "dedicatedAccount.active": true });
+    if (!departmentWallet && !receiverNumber && customerCode) departmentWallet = await DepartmentWallet.findOne({ paystackCustomerCode: customerCode, "dedicatedAccount.active": true });
+    if (departmentWallet) {
+      if (receiverNumber && String(departmentWallet.dedicatedAccount?.accountNumber) !== receiverNumber) return res.sendStatus(200);
+      if (!receiverNumber && customerCode && String(departmentWallet.paystackCustomerCode) !== customerCode) return res.sendStatus(200);
+      const amount = naira(amountKobo / 100);
+      const points = Math.floor(amount * POINT_RATE);
+      const payerName = String(auth.sender_name || `${eventData.customer?.first_name || ""} ${eventData.customer?.last_name || ""}`.trim() || "Bank transfer").trim();
+      const session = await mongoose.startSession(); let duplicate = false;
+      try { await session.withTransaction(async () => {
+        const existing = await DepartmentWalletTransaction.findOne({ reference }).session(session);
+        if (existing) { duplicate = true; return; }
+        const current = await DepartmentWallet.findById(departmentWallet._id).session(session);
+        if (!current?.dedicatedAccount?.active) throw new Error("Department dedicated account is no longer active.");
+        current.balancePoints = Number(current.balancePoints || 0) + points;
+        current.totalFundedNaira = Number(current.totalFundedNaira || 0) + amount;
+        current.totalPointsIssued = Number(current.totalPointsIssued || 0) + points;
+        current.dvaReferences.push({ reference, amount, createdAt: new Date(verified.paid_at || Date.now()) });
+        await current.save({ session });
+        await DepartmentWalletTransaction.create([{ department: current.department, wallet: current._id, type: "funding", direction: "credit", amountNaira: amount, points, reference, status: "successful", description: "Department dedicated virtual account bank transfer", completedAt: new Date(verified.paid_at || Date.now()), metadata: { source: "paystack_department_dva", paystackTransactionId: String(verified.id || ""), payerName, receivingAccountLast4: receiverNumber.slice(-4), paystackCustomerCode: customerCode } }], { session });
+      }); } finally { await session.endSession(); }
+      return res.status(200).json({ received: true, duplicate, handled: "department_wallet_dva" });
     }
 
     let wallet = null;
@@ -1128,6 +1143,60 @@ router.get("/withdrawals", authMiddleware, async (req, res) => {
  *
  * Never expose this helper through a public client-controlled request.
  */
+async function findAssignedDepartmentForEarning(userId, metadata = {}) {
+  const departmentId = String(metadata?.departmentId || "").trim();
+  let department = null;
+  if (departmentId && mongoose.isValidObjectId(departmentId)) {
+    department = await Department.findOne({ _id: departmentId, "staff.user": userId }).select("_id name staff").lean();
+  } else {
+    // Resource/chapter earnings may carry only the resource's department name.
+    // Use it only when it uniquely identifies a department the uploader belongs to.
+    if (metadata?.resourceId && mongoose.isValidObjectId(String(metadata.resourceId))) {
+      const resource = await Resources.findById(metadata.resourceId).select("department").lean();
+      if (resource?.department) {
+        const namedMatches = await Department.find({ name: resource.department, "staff.user": userId }).select("_id name staff").limit(2).lean();
+        if (namedMatches.length === 1) department = namedMatches[0];
+      }
+    }
+    if (!department) {
+      // Otherwise auto-attribute only when the uploader is assigned to exactly one department.
+      const assigned = await Department.find({ "staff.user": userId }).select("_id name staff").limit(2).lean();
+      if (assigned.length === 1) department = assigned[0];
+    }
+  }
+  if (!department || !(department.staff || []).some(member => String(member.user) === String(userId))) return null;
+  return department;
+}
+
+async function redirectAssignedStaffEarningInSession(userId, amount, description, reference, metadata, session) {
+  const department = await findAssignedDepartmentForEarning(userId, metadata);
+  if (!department) return null;
+  const existing = await WalletTransaction.findOne({ reference }).session(session);
+  if (existing) return { redirected: true, duplicate: true, department };
+  const wallet = await DepartmentWallet.findOneAndUpdate(
+    { department: department._id }, { $setOnInsert: { department: department._id } },
+    { new: true, upsert: true, setDefaultsOnInsert: true, session }
+  );
+  wallet.withdrawableBalanceNaira = naira(Number(wallet.withdrawableBalanceNaira || 0) + amount);
+  wallet.totalEarningsNaira = naira(Number(wallet.totalEarningsNaira || 0) + amount);
+  await wallet.save({ session });
+  const departmentReference = `DEPT-EARN-${reference}`.slice(0, 120);
+  await DepartmentWalletTransaction.create([{
+    department: department._id, wallet: wallet._id, type: "staff_earning", direction: "credit",
+    amountNaira: amount, points: 0, reference: departmentReference, status: "successful",
+    recipient: userId, description: `${description} — credited to ${department.name} withdrawable wallet`,
+    completedAt: new Date(), metadata: { ...metadata, sourceReference: reference, earningOwner: "department", uploaderId: String(userId) }
+  }], { session });
+  const personalWallet = await getWallet(userId, session);
+  await WalletTransaction.create([{
+    user: userId, wallet: personalWallet._id, type: "department_earning_redirect", direction: "credit",
+    amount, status: "successful", reference, balanceType: "earned_cash",
+    description: `${description} — redirected to ${department.name}; not added to your personal withdrawable balance.`,
+    completedAt: new Date(), metadata: { ...metadata, redirectedToDepartment: String(department._id), departmentName: department.name, departmentReference, personalBalanceCredited: false }
+  }], { session });
+  return { redirected: true, department, departmentWallet: wallet };
+}
+
 export async function creditEarnedCash(userId, amountInput, description = "Platform earnings", reference = null, metadata = {}) {
   const amount = naira(amountInput);
   if (!mongoose.isValidObjectId(userId) || !Number.isFinite(amount) || amount <= 0) {
@@ -1138,15 +1207,15 @@ export async function creditEarnedCash(userId, amountInput, description = "Platf
     let updatedWallet;
     let earningReference = reference || null;
     let newlyCredited = false;
+    let redirectedDepartment = null;
     await session.withTransaction(async () => {
       const wallet = await getWallet(userId, session);
       const ref = earningReference || makeReference("EARN");
       earningReference = ref;
       const existing = await WalletTransaction.findOne({ reference: ref }).session(session);
-      if (existing) {
-        updatedWallet = wallet;
-        return;
-      }
+      if (existing) { updatedWallet = wallet; return; }
+      const redirected = await redirectAssignedStaffEarningInSession(userId, amount, description, ref, metadata, session);
+      if (redirected?.redirected) { redirectedDepartment = redirected.department; updatedWallet = wallet; newlyCredited = true; return; }
       wallet.earnedCashBalance = naira(wallet.earnedCashBalance + amount);
       wallet.totalEarned = naira(wallet.totalEarned + amount);
       await wallet.save({ session });
@@ -1167,16 +1236,16 @@ export async function creditEarnedCash(userId, amountInput, description = "Platf
       updatedWallet = wallet;
     });
     if (newlyCredited) {
+      const redirected = Boolean(redirectedDepartment);
       await notifyWalletUser(userId, {
-        title: "Earnings credited",
-        message: `${formatNaira(amount)} in earned cash has been added to your withdrawable balance.`,
-        type: "earned_cash_credited", url: "/personal-wallet.html",
-        data: { amount, reference: earningReference, description, direction: "credit", status: "successful", balanceType: "earned_cash", transactionType: "earned_cash_credit" }
+        title: redirected ? "Department earnings recorded" : "Earnings credited",
+        message: redirected ? `${formatNaira(amount)} generated from your activity has been credited to ${redirectedDepartment.name}'s withdrawable wallet, not your personal balance.` : `${formatNaira(amount)} in earned cash has been added to your withdrawable balance.`,
+        type: redirected ? "department_earning_redirected" : "earned_cash_credited", url: "/personal-wallet.html",
+        data: { amount, reference: earningReference, description, direction: "credit", status: "successful", balanceType: "earned_cash", transactionType: redirected ? "department_earning_redirect" : "earned_cash_credit", redirectedToDepartment: redirected ? String(redirectedDepartment._id) : null }
       }, "Earned-cash credit");
-      try {
-        await sendUserTransactionEmail(userId, "earned_cash_credited", { amount, reference: earningReference, description, direction: "credit", status: "successful", balanceType: "earned_cash", date: new Date() });
-      } catch (emailError) {
-        console.error("[Wallet][Email] Earned-cash email failed:", emailError);
+      if (!redirected) {
+        try { await sendUserTransactionEmail(userId, "earned_cash_credited", { amount, reference: earningReference, description, direction: "credit", status: "successful", balanceType: "earned_cash", date: new Date() }); }
+        catch (emailError) { console.error("[Wallet][Email] Earned-cash email failed:", emailError); }
       }
     }
     return updatedWallet;
@@ -1197,6 +1266,8 @@ export async function creditEarnedCashInSession(userId, amountInput, reference, 
 
   const existing = await WalletTransaction.findOne({ reference }).session(session);
   if (existing) return await getWallet(userId, session);
+  const redirected = await redirectAssignedStaffEarningInSession(userId, amount, "Platform creator earnings", reference, metadata, session);
+  if (redirected?.redirected) return await getWallet(userId, session);
 
   const wallet = await getWallet(userId, session);
   wallet.earnedCashBalance = naira(wallet.earnedCashBalance + amount);

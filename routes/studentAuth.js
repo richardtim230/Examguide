@@ -1,10 +1,12 @@
 import express from "express";
+import mongoose from "mongoose";
 import multer from "multer";
 import path from "path";
 import fs from "fs";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import User from "../models/User.js";
+import Department from "../models/Department.js";
 import ExamSet from "../models/ExamSet.js";
 import {
   creditEarnedCash,
@@ -80,10 +82,9 @@ function authenticate(req, res, next) {
 const MOCK_CREATOR_TASK_POINT_REWARD = 16;
 
 /**
- * Credit the exam creator's task-point balance (User.points).
- * This must never add the reward to User.creditPoints.
- *
- * Returns the updated creator when successful, otherwise null.
+ * Credit the exam creator's reward. If the creator is formally assigned to the
+ * exam's department, the cash reward is redirected to that department wallet
+ * and is not also added to the creator's personal task-point balance.
  */
 async function creditCreatorTaskPoints(creatorId, departmentId = null) {
   if (!creatorId) {
@@ -94,14 +95,19 @@ async function creditCreatorTaskPoints(creatorId, departmentId = null) {
   let taskPointsCredited = false;
 
   try {
-    const creator = await User.findByIdAndUpdate(
-      creatorId,
-      { $inc: { points: MOCK_CREATOR_TASK_POINT_REWARD } },
-      { new: true, runValidators: true }
-    ).select("points creditPoints fullname email");
+    let assignedDepartment = null;
+    if (departmentId && mongoose.isValidObjectId(String(departmentId))) {
+      assignedDepartment = await Department.findOne({ _id: departmentId, "staff.user": creatorId }).select("_id").lean();
+    } else {
+      const memberships = await Department.find({ "staff.user": creatorId }).select("_id").limit(2).lean();
+      if (memberships.length === 1) assignedDepartment = memberships[0];
+    }
+    const creator = assignedDepartment
+      ? await User.findById(creatorId).select("points creditPoints fullname email")
+      : await User.findByIdAndUpdate(creatorId, { $inc: { points: MOCK_CREATOR_TASK_POINT_REWARD } }, { new: true, runValidators: true }).select("points creditPoints fullname email");
 
     if (!creator) return null;
-    taskPointsCredited = true;
+    taskPointsCredited = !assignedDepartment;
 
     // Convert 16 Task Points to withdrawable cash using wallet.js's rate.
     // At ₦0.50 per point, the withdrawable reward is ₦8.00.

@@ -14,7 +14,7 @@ import crypto from "crypto";
 import { sendEmail } from "../services/emailService.js";
 import authMiddleware from "../middleware/auth.js";
 import { resourceUpload } from "../middleware/upload.js";
-import { DepartmentWallet, DepartmentWalletTransaction } from "../models/DepartmentWallet.js";
+import { DepartmentWallet, DepartmentWalletTransaction, DepartmentWalletWithdrawal } from "../models/DepartmentWallet.js";
 import { WalletTransaction } from "./wallet.js";
 
 const router = express.Router();
@@ -373,24 +373,24 @@ router.get("/:slug/finance", requireAuth, async (req, res) => {
     const wallet = await getDepartmentWallet(department._id);
     const page = Math.max(1, Number.parseInt(req.query.page || "1", 10));
     const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit || "30", 10)));
-    const [transactions, transactionCount, funded, students, courses, exams, examActivity, attributedEarnings, earningsCount, departmentUsers] = await Promise.all([
-      DepartmentWalletTransaction.find({ department: department._id }).populate("initiatedBy", "fullname username").populate("recipient", "fullname username studentId").sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    const [transactions, transactionCount, funded, students, courses, exams, examActivity, earnings] = await Promise.all([
+      DepartmentWalletTransaction.find({ department: department._id }).populate("recipient", "fullname username studentId").populate("initiatedBy", "fullname username").sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       DepartmentWalletTransaction.countDocuments({ department: department._id }),
       DepartmentWalletTransaction.aggregate([{ $match: { department: department._id, type: "funding", status: "successful" } }, { $group: { _id: null, total: { $sum: "$amountNaira" } } }]),
       User.countDocuments({ department: department._id, userType: "student" }),
       Course.countDocuments({ departmentId: department._id }),
       ExamSet.countDocuments({ departmentId: department._id }),
       ExamSet.aggregate([{ $match: { departmentId: department._id } }, { $group: { _id: null, attempts: { $sum: { $ifNull: ["$attemptSummary.attempts", 0] } } } }]),
-      WalletTransaction.aggregate([{ $match: { status: "successful", "metadata.departmentId": String(department._id) } }, { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } }]),
-      WalletTransaction.countDocuments({ status: "successful", "metadata.departmentId": String(department._id) }),
-      User.find({ $or: [{ department: department._id }, { _id: { $in: (department.staff || []).map(item => item.user) } }] }).select("_id").lean()
+      DepartmentWalletTransaction.aggregate([{ $match: { department: department._id, type: "staff_earning", status: "successful" } }, { $group: { _id: null, total: { $sum: "$amountNaira" }, count: { $sum: 1 } } }])
     ]);
-    const withdrawalModel = mongoose.models.WalletWithdrawal;
-    const withdrawals = withdrawalModel ? await withdrawalModel.find({ user: { $in: departmentUsers.map(user => user._id) } }).populate("user", "fullname username").sort({ createdAt: -1 }).limit(20).lean() : [];
-    const withdrawalTotal = withdrawals.filter(item => ["paid", "processing", "pending"].includes(item.status)).reduce((sum, item) => sum + Number(item.amount || 0), 0);
-    res.json({ success: true, wallet, stats: { balancePoints: Number(wallet.balancePoints || 0), totalFundedNaira: Number(funded[0]?.total || 0), students, courses, examinations: exams, examAttempts: Number(examActivity[0]?.attempts || 0), attributedCreatorEarningsNaira: Number(attributedEarnings[0]?.total || 0), attributedCreatorEarningTransactions: earningsCount, staffWithdrawalsNaira: withdrawalTotal, staffWithdrawalRequests: withdrawals.length }, transactions, withdrawals, pagination: { page, limit, total: transactionCount } });
+    const withdrawals = await DepartmentWalletWithdrawal.find({ department: department._id }).sort({ createdAt: -1 }).limit(50).lean();
+    res.json({ success: true, wallet, payoutAccount: wallet.payoutAccount || null, dedicatedAccount: publicDepartmentDedicatedAccount(wallet.dedicatedAccount), stats: { balancePoints: Number(wallet.balancePoints || 0), withdrawableBalanceNaira: Number(wallet.withdrawableBalanceNaira || 0), totalFundedNaira: Number(funded[0]?.total || 0), totalEarningsNaira: Number(earnings[0]?.total || 0), totalWithdrawnNaira: Number(wallet.totalWithdrawnNaira || 0), students, courses, examinations: exams, examAttempts: Number(examActivity[0]?.attempts || 0), attributedCreatorEarningsNaira: Number(earnings[0]?.total || 0), attributedCreatorEarningTransactions: Number(earnings[0]?.count || 0) }, transactions, withdrawals, pagination: { page, limit, total: transactionCount } });
   } catch (error) { res.status(500).json({ success: false, message: error.message || "Unable to load department finance" }); }
 });
+function publicDepartmentDedicatedAccount(account) {
+  if (!account) return null;
+  return { accountName: account.accountName || "", accountNumber: account.accountNumber || "", bankName: account.bankName || "", bankSlug: account.bankSlug || "", currency: account.currency || "NGN", active: Boolean(account.active), assigned: Boolean(account.assigned), createdAt: account.createdAt || null };
+}
 router.post("/:slug/finance/fund/initialize", requireAuth, async (req, res) => {
   try {
     const department = await getDepartment(req.params.slug);
@@ -425,6 +425,67 @@ router.post("/:slug/finance/fund/verify", requireAuth, async (req, res) => {
     try { await session.withTransaction(async () => { const fresh = await DepartmentWalletTransaction.findOne({ _id: tx._id, status: "pending" }).session(session); if (!fresh) return; const wallet = await DepartmentWallet.findById(fresh.wallet).session(session); if (!wallet) throw new Error("Department wallet not found"); wallet.balancePoints += fresh.points; wallet.totalFundedNaira += fresh.amountNaira; wallet.totalPointsIssued += fresh.points; await wallet.save({ session }); fresh.status = "successful"; fresh.completedAt = new Date(); fresh.metadata = { ...(fresh.metadata || {}), paystackTransactionId: verified.id, channel: verified.channel }; await fresh.save({ session }); }); } finally { await session.endSession(); }
     res.json({ success: true, message: "Department wallet funded successfully", wallet: await getDepartmentWallet(department._id), transaction: await DepartmentWalletTransaction.findById(tx._id) });
   } catch (error) { res.status(error.status || 500).json({ success: false, message: error.message || "Unable to verify department funding" }); }
+});
+// Create or retrieve a department-owned Paystack dedicated virtual account.
+router.get("/:slug/finance/banks", requireAuth, async (req,res)=>{
+  try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!(await membership(req,department,["department_admin"])))return res.status(403).json({success:false,message:"Only department administrators can manage payout details"}); const banks=await paystackDepartmentRequest("/bank?currency=NGN&perPage=300"); return res.json({success:true,banks:(banks||[]).map(b=>({name:b.name,code:b.code,slug:b.slug}))}); }
+  catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to load banks"});}
+});
+router.get("/:slug/finance/dedicated-account", requireAuth, async (req, res) => {
+  try { const department = await getDepartment(req.params.slug); if (!department) return res.status(404).json({ success:false, message:"Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success:false, message:"Only department administrators can access the department bank account" });
+    const wallet = await getDepartmentWallet(department._id); return res.json({ success:true, account: publicDepartmentDedicatedAccount(wallet.dedicatedAccount), accountReady:Boolean(wallet.dedicatedAccount?.accountNumber && wallet.dedicatedAccount?.active) });
+  } catch (error) { return res.status(500).json({ success:false, message:error.message || "Unable to load department account" }); }
+});
+router.post("/:slug/finance/dedicated-account", requireAuth, async (req, res) => {
+  let lockAcquired = false;
+  try { const department = await getDepartment(req.params.slug); if (!department) return res.status(404).json({ success:false, message:"Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success:false, message:"Only department administrators can create the department bank account" });
+    if (req.body?.consent !== true) return res.status(400).json({ success:false, message:"Please confirm authorization to create a dedicated account for this department." });
+    const wallet = await getDepartmentWallet(department._id);
+    if (wallet.dedicatedAccount?.accountNumber && wallet.dedicatedAccount.active) return res.json({ success:true, alreadyAssigned:true, account:publicDepartmentDedicatedAccount(wallet.dedicatedAccount) });
+    const departmentAdminProfile = await User.findById(idOf(req.user)).select("email phone phoneNumber mobile").lean();
+    const email = clean(department.contactEmail || departmentAdminProfile?.email || req.user.email).toLowerCase();
+    const phoneRaw = clean(department.contactPhone || departmentAdminProfile?.phone || departmentAdminProfile?.phoneNumber || departmentAdminProfile?.mobile || req.user.phone || req.user.phoneNumber);
+    const phoneDigits = phoneRaw.replace(/\D/g, ""); const phone = phoneDigits.length === 11 && phoneDigits.startsWith("0") ? `+234${phoneDigits.slice(1)}` : phoneDigits.length === 13 && phoneDigits.startsWith("234") ? `+${phoneDigits}` : phoneRaw.startsWith("+") && phoneDigits.length >= 10 ? `+${phoneDigits}` : "";
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ success:false, message:"Add a valid department contact email before creating its dedicated account." });
+    if (!phone) return res.status(400).json({ success:false, message:"Add a valid Nigerian department contact phone number before creating its dedicated account." });
+    const now = new Date(); const locked = await DepartmentWallet.findOneAndUpdate({ _id:wallet._id, $or:[{dedicatedAccountCreationLockUntil:{$exists:false}},{dedicatedAccountCreationLockUntil:null},{dedicatedAccountCreationLockUntil:{$lt:now}}] },{$set:{dedicatedAccountCreationLockUntil:new Date(Date.now()+180000)}},{new:true});
+    if (!locked) return res.status(409).json({ success:false, message:"A dedicated account request is already processing. Refresh shortly." }); lockAcquired = true;
+    const split = String(department.name || "Department").trim().split(/\s+/); const firstName = split.pop() || "Department"; const lastName = split.join(" ") || firstName;
+    const metadata = { examcompassDepartmentId:String(department._id), examcompassDepartmentWalletId:String(wallet._id), purpose:"department_wallet_funding" };
+    let customer = null; if (locked.paystackCustomerCode) { try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(locked.paystackCustomerCode)}`); } catch (e) { if (e.status !== 404) throw e; } }
+    if (!customer) { try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(email)}`); } catch (e) { if (e.status !== 404) throw e; } }
+    if (customer?.customer_code) { const mapped = customer.metadata?.examcompassDepartmentId; if ((mapped && String(mapped) !== String(department._id)) || customer.metadata?.examcompassUserId || customer.metadata?.purpose === "student_wallet_funding") { const e = new Error("This Paystack customer is already linked to another ExamCompass wallet. Use a unique department contact email."); e.status=409; throw e; } customer = { ...customer, ...await paystackDepartmentRequest(`/customer/${encodeURIComponent(customer.customer_code)}`,{method:"PUT",body:JSON.stringify({first_name:firstName,last_name:lastName,phone,metadata})}) }; }
+    else customer = await paystackDepartmentRequest("/customer",{method:"POST",body:JSON.stringify({email,first_name:firstName,last_name:lastName,phone,metadata})});
+    if (!customer?.customer_code) throw new Error("Paystack did not return a valid department customer code.");
+    let dva = customer.dedicated_account; if (!(dva?.account_number && dva?.active && dva?.assigned)) { const body={customer:customer.customer_code,first_name:firstName,last_name:lastName,phone}; if (String(process.env.PAYSTACK_SECRET_KEY||"").startsWith("sk_test_")) body.preferred_bank="test-bank"; dva=await paystackDepartmentRequest("/dedicated_account",{method:"POST",body:JSON.stringify(body)}); }
+    if (!dva?.account_number || !dva?.account_name || !(dva.active===true || Number(dva.active)===1)) throw new Error("Paystack did not return an active dedicated account for this department.");
+    const account={id:Number(dva.id)||undefined,accountName:String(dva.account_name),accountNumber:String(dva.account_number),bankName:String(dva.bank?.name||""),bankSlug:String(dva.bank?.slug||dva.bank?.name||"").toLowerCase().replace(/\s+/g,"-"),currency:String(dva.currency||"NGN").toUpperCase(),active:true,assigned:Boolean(dva.assigned),createdAt:dva.created_at?new Date(dva.created_at):new Date(),consentAt:new Date(),consentedBy:idOf(req.user)};
+    await DepartmentWallet.updateOne({_id:wallet._id},{$set:{paystackCustomerCode:String(customer.customer_code),dedicatedAccount:account},$unset:{dedicatedAccountCreationLockUntil:""}}); lockAcquired=false;
+    return res.status(201).json({success:true,account:publicDepartmentDedicatedAccount(account),message:"The department dedicated bank account is ready."});
+  } catch(error) { if(lockAcquired) await DepartmentWallet.updateOne({department:(await getDepartment(req.params.slug))?._id},{$unset:{dedicatedAccountCreationLockUntil:""}}).catch(()=>{}); return res.status(error.status||502).json({success:false,message:error.message||"Unable to create department dedicated account"}); }
+});
+router.post("/:slug/finance/payout-account", requireAuth, async (req,res)=>{
+  try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!(await membership(req,department,["department_admin"])))return res.status(403).json({success:false,message:"Only department administrators can update payout details"});
+    const accountNumber=clean(req.body.accountNumber).replace(/\D/g,""); const bankCode=clean(req.body.bankCode); if(!/^\d{10}$/.test(accountNumber)||!bankCode)return res.status(400).json({success:false,message:"A valid 10-digit account number and bank code are required"});
+    const resolved=await paystackDepartmentRequest(`/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`); if(!resolved.account_name)return res.status(400).json({success:false,message:"Paystack could not verify this bank account"});
+    const wallet=await getDepartmentWallet(department._id); wallet.payoutAccount={bankCode,bankName:clean(req.body.bankName)||bankCode,accountNumber,accountName:resolved.account_name,verified:true,verifiedAt:new Date(),updatedAt:new Date()}; await wallet.save(); return res.json({success:true,payoutAccount:wallet.payoutAccount});
+  } catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to verify payout account"});}
+});
+router.post("/:slug/finance/withdraw", requireAuth, async(req,res)=>{
+  const session=await mongoose.startSession(); try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!(await membership(req,department,["department_admin"])))return res.status(403).json({success:false,message:"Only department administrators can request withdrawals"});
+    const amount=Math.round(Number(req.body.amount)*100)/100; const min=Math.max(500,Number(process.env.WALLET_MIN_WITHDRAWAL_NAIRA||500)); if(!Number.isFinite(amount)||amount<min)return res.status(400).json({success:false,message:`Minimum withdrawal is ₦${min.toLocaleString()}`});
+    let withdrawal; await session.withTransaction(async()=>{const wallet=await DepartmentWallet.findOne({department:department._id}).session(session); if(!wallet?.payoutAccount?.verified)return Object.assign(new Error("Verify the department payout bank account before requesting a withdrawal."),{status:400}); if(Number(wallet.withdrawableBalanceNaira||0)<amount)return Object.assign(new Error("Insufficient department withdrawable balance."),{status:402}); wallet.withdrawableBalanceNaira=Math.round((wallet.withdrawableBalanceNaira-amount)*100)/100; await wallet.save({session}); const reference=financeRef("DEPT-WD"); [withdrawal]=await DepartmentWalletWithdrawal.create([{department:department._id,wallet:wallet._id,amount,status:"pending",reference,payoutAccount:wallet.payoutAccount,requestedBy:idOf(req.user)}],{session}); await DepartmentWalletTransaction.create([{department:department._id,wallet:wallet._id,type:"withdrawal",direction:"debit",amountNaira:amount,points:0,reference,status:"pending",initiatedBy:idOf(req.user),description:"Department withdrawal request",metadata:{withdrawalId:String(withdrawal._id)}}],{session}); });
+    return res.status(201).json({success:true,message:"Department withdrawal request submitted.",withdrawal});
+  }catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to submit withdrawal request"});}finally{await session.endSession();}
+});
+router.patch("/:slug/finance/withdrawals/:withdrawalId/process", requireAuth, async(req,res)=>{
+  const session=await mongoose.startSession(); try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!globalAdmin(req.user))return res.status(403).json({success:false,message:"Platform administrator access required"});
+    const status=clean(req.body.status).toLowerCase(); if(!["processing","paid","rejected","failed"].includes(status))return res.status(400).json({success:false,message:"Invalid withdrawal status"});
+    let updated; await session.withTransaction(async()=>{const withdrawal=await DepartmentWalletWithdrawal.findOne({_id:req.params.withdrawalId,department:department._id}).session(session); if(!withdrawal)throw Object.assign(new Error("Department withdrawal request not found"),{status:404}); if(["paid","rejected","failed"].includes(withdrawal.status))throw Object.assign(new Error("This withdrawal request has already been finalised"),{status:409}); withdrawal.status=status; withdrawal.adminNote=clean(req.body.adminNote); if(["paid","rejected","failed"].includes(status))withdrawal.processedAt=new Date(); await withdrawal.save({session}); const tx=await DepartmentWalletTransaction.findOne({department:department._id,reference:withdrawal.reference,type:"withdrawal"}).session(session); if(tx){tx.status=status; tx.metadata={...(tx.metadata||{}),adminNote:withdrawal.adminNote}; if(status==="paid")tx.completedAt=new Date(); await tx.save({session});} if(status==="paid"){const paidWallet=await DepartmentWallet.findById(withdrawal.wallet).session(session); paidWallet.totalWithdrawnNaira=Math.round((Number(paidWallet.totalWithdrawnNaira||0)+Number(withdrawal.amount))*100)/100; await paidWallet.save({session});} if(["rejected","failed"].includes(status)){const wallet=await DepartmentWallet.findById(withdrawal.wallet).session(session); wallet.withdrawableBalanceNaira=Math.round((Number(wallet.withdrawableBalanceNaira||0)+Number(withdrawal.amount))*100)/100; await wallet.save({session}); await DepartmentWalletTransaction.create([{department:department._id,wallet:wallet._id,type:"withdrawal_reversal",direction:"credit",amountNaira:withdrawal.amount,points:0,reference:financeRef("DEPT-WD-REV"),status:"successful",description:`Reversal of ${status} department withdrawal`,metadata:{withdrawalId:String(withdrawal._id),originalReference:withdrawal.reference}}],{session});} updated=withdrawal; });
+    return res.json({success:true,message:`Department withdrawal marked ${status}.`,withdrawal:updated});
+  }catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to process department withdrawal"});}finally{await session.endSession();}
 });
 router.post("/:slug/finance/transfer", requireAuth, async (req, res) => {
   const session = await mongoose.startSession();
