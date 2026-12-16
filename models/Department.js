@@ -59,6 +59,14 @@ const DepartmentSchema = new mongoose.Schema({
     whatsapp: { type: String, trim: true, maxlength: 500, default: "" }
   },
   published: { type: Boolean, default: true, index: true },
+  // One-time department activation fee; legacy departments default to unpaid.
+  activationFeePaid: { type: Boolean, default: false, index: true },
+  activationFeeAmountNaira: { type: Number, default: 10000 },
+  activationFeePaymentReference: { type: String, default: "", index: true },
+  activationFeePaymentStatus: { type: String, enum: ["unpaid", "pending", "failed", "paid"], default: "unpaid" },
+  activationFeeAuthorizationUrl: { type: String, default: "" },
+  activationFeePaidAt: { type: Date, default: null },
+  activationFeePaidBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
   staff: { type: [DepartmentStaffSchema], default: [] },
   pendingStaffInvitations: [{
     user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
