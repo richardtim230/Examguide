@@ -14,6 +14,8 @@ import crypto from "crypto";
 import { sendEmail } from "../services/emailService.js";
 import authMiddleware from "../middleware/auth.js";
 import { resourceUpload } from "../middleware/upload.js";
+import { DepartmentWallet, DepartmentWalletTransaction, DepartmentWalletWithdrawal } from "../models/DepartmentWallet.js";
+import { WalletTransaction } from "./wallet.js";
 
 const router = express.Router();
 
@@ -73,7 +75,7 @@ router.get("/resolve-host", async (req, res) => {
     const department = await Department.findOne({ slug, ...publicDepartmentFilter })
       .populate("faculty", "name")
       .populate("institution", "name abbreviation slug")
-      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses executives announcements published")
+      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website socialLinks courses executives announcements published")
       .lean();
     if (!department) return res.status(404).json({ success: false, message: "No published department is configured for this subdomain" });
     department.domain = `${department.slug}.${BASE_DOMAIN}`;
@@ -98,7 +100,7 @@ router.get("/resolve-host/content", async (req, res) => {
       DepartmentContent.find(filter).sort({ createdAt: -1 }).limit(100).lean(),
       ExamSet.find({ departmentId: department._id }).select("title subject accessCode duration examType examCategory academicLevel createdAt").sort({ createdAt: -1 }).lean(),
       Course.find({ departmentId: department._id, published: true }).select("title slug courseCode description level semester academicYear creditUnits topics imageUrl cover createdAt").sort({ level: 1, semester: 1, title: 1 }).lean(),
-      Resource.find({ departmentId: department._id }).select("title description type course link fileId fileMime fileSize downloads createdAt").sort({ createdAt: -1 }).limit(100).lean(),
+      Resource.find({ departmentId: department._id }).select("title description type course link fileId fileUrl fileName fileMime fileSize downloads createdAt").sort({ createdAt: -1 }).limit(100).lean(),
       LectureNote.find({ departmentId: department._id }).select("title course content author createdAt updatedAt").sort({ createdAt: -1 }).limit(100).lean(),
       PastQuestion.find({ departmentId: department._id }).select("course title year type description fileUrl mimetype createdAt").sort({ createdAt: -1 }).limit(100).lean()
     ]);
@@ -126,7 +128,7 @@ router.get("/:slug", async (req, res) => {
     const department = await Department.findOne({ slug: slugify(req.params.slug), ...publicDepartmentFilter })
       .populate("faculty", "name")
       .populate("institution", "name abbreviation slug")
-      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses executives announcements published")
+      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website socialLinks courses executives announcements published")
       .lean();
     if (!department) return res.status(404).json({ success: false, message: "Department website not found" });
     department.domain = `${department.slug}.${BASE_DOMAIN}`;
@@ -148,7 +150,7 @@ router.get("/:slug/content", async (req, res) => {
       DepartmentContent.find(filter).sort({ createdAt: -1 }).limit(100).lean(),
       ExamSet.find({ departmentId: department._id }).select("title subject accessCode duration examType examCategory academicLevel createdAt").sort({ createdAt: -1 }).lean(),
       Course.find({ departmentId: department._id, published: true }).select("title slug courseCode description level semester academicYear creditUnits topics imageUrl cover createdAt").sort({ level: 1, semester: 1, title: 1 }).lean(),
-      Resource.find({ departmentId: department._id }).select("title description type course link fileId fileMime fileSize downloads createdAt").sort({ createdAt: -1 }).limit(100).lean(),
+      Resource.find({ departmentId: department._id }).select("title description type course link fileId fileUrl fileName fileMime fileSize downloads createdAt").sort({ createdAt: -1 }).limit(100).lean(),
       LectureNote.find({ departmentId: department._id }).select("title course content author createdAt updatedAt").sort({ createdAt: -1 }).limit(100).lean(),
       PastQuestion.find({ departmentId: department._id }).select("course title year type description fileUrl mimetype createdAt").sort({ createdAt: -1 }).limit(100).lean()
     ]);
@@ -161,8 +163,17 @@ router.get("/:slug/dashboard", requireAuth, async (req, res) => {
   try {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
-    await department.populate("institution", "name abbreviation slug logo");
-    await department.populate("staff.user", "fullname username studentId email role active status");
+
+    // The dashboard response is consumed by the department admin frontend.
+    // Populate the linked institution here as well as on the public endpoints;
+    // otherwise Mongoose returns only the institution ObjectId and the UI falls
+    // back to the generic label "Institution".
+    await Promise.all([
+      department.populate("institution", "name abbreviation slug"),
+      department.populate("faculty", "name"),
+      department.populate("staff.user", "fullname username studentId email role active status")
+    ]);
+
     if (!(await membership(req, department))) return res.status(403).json({ success: false, message: "You are not assigned to this department" });
     const [contentCount, examCount, courseCount] = await Promise.all([
       DepartmentContent.countDocuments({ departmentId: department._id }),
@@ -182,6 +193,17 @@ router.patch("/:slug/settings", requireAuth, async (req, res) => {
     if (!(await membership(req, department, ["department_admin", "editor"]))) return res.status(403).json({ success: false, message: "Insufficient department permissions" });
     const fields = ["subtitle", "description", "welcomeMessage", "logo", "backgroundImage", "accentColor", "contactEmail", "contactPhone", "website", "courses", "published"];
     for (const field of fields) if (Object.hasOwn(req.body, field)) department[field] = req.body[field];
+    if (Object.hasOwn(req.body, "socialLinks")) {
+      const platforms = ["instagram", "facebook", "x", "linkedin", "tiktok", "youtube", "telegram", "whatsapp"];
+      if (!req.body.socialLinks || typeof req.body.socialLinks !== "object" || Array.isArray(req.body.socialLinks)) return res.status(400).json({ success: false, message: "Social links must be an object" });
+      const links = {};
+      for (const platform of platforms) {
+        const value = clean(req.body.socialLinks[platform] || "").slice(0, 500);
+        if (value && !/^https?:\/\//i.test(value) && !/^@?[a-z0-9._+-]{2,}$/i.test(value)) return res.status(400).json({ success: false, message: `Enter a valid ${platform} profile URL or handle` });
+        links[platform] = value;
+      }
+      department.socialLinks = links;
+    }
     if (Object.hasOwn(req.body, "executives")) {
       if (!Array.isArray(req.body.executives) || req.body.executives.length > 30) return res.status(400).json({ success: false, message: "Executives must be a list of no more than 30 profiles" });
       const allowed = ["name", "position", "email", "phone", "photo", "linkedin", "instagram", "facebook", "twitter", "tiktok", "website", "detail", "about"];
@@ -212,9 +234,9 @@ router.patch("/:slug/settings", requireAuth, async (req, res) => {
 // Search staff accounts by public username or student/user ID only. Email and MongoDB IDs are intentionally excluded.
 router.get("/:slug/staff/search", requireAuth, async (req, res) => {
   try {
-    if (!globalAdmin(req.user)) return res.status(403).json({ success: false, message: "Only platform administrators can search staff accounts" });
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can manage staff" });
     const q = clean(req.query.q);
     if (q.length < 2) return res.json({ success: true, users: [] });
     const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -232,9 +254,9 @@ router.get("/:slug/staff/search", requireAuth, async (req, res) => {
 router.post("/:slug/staff/invite", requireAuth, async (req, res) => {
   let createdUser = null;
   try {
-    if (!globalAdmin(req.user)) return res.status(403).json({ success: false, message: "Only platform administrators can invite department staff" });
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can invite staff" });
     const role = clean(req.body.role);
     if (!["department_admin", "lecturer", "editor"].includes(role)) return res.status(400).json({ success: false, message: "Choose a valid department role" });
     let user;
@@ -315,19 +337,224 @@ router.post("/:slug/staff/accept", async (req, res) => {
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
 });
 
-// Assign / update department staff. Only global administrators can grant access.
-router.post("/:slug/staff", requireAuth, async (req, res) => {
-  return res.status(410).json({ success: false, message: "Direct staff assignment is disabled. Use the email invitation workflow so the user can verify and accept access." });
+// Department administrators can update roles and remove staff within their own department.
+router.patch("/:slug/staff/:userId", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can update staff roles" });
+    const role = clean(req.body.role);
+    if (!["department_admin", "lecturer", "editor"].includes(role)) return res.status(400).json({ success: false, message: "Choose a valid department role" });
+    const member = department.staff.find(item => String(item.user) === String(req.params.userId));
+    if (!member) return res.status(404).json({ success: false, message: "Staff member not found in this department" });
+    if (String(member.user) === idOf(req.user) && role !== "department_admin") return res.status(400).json({ success: false, message: "You cannot remove your own department administrator role" });
+    member.role = role;
+    await department.save();
+    await department.populate("staff.user", "fullname username studentId email role active status");
+    res.json({ success: true, staff: department.staff });
+  } catch (error) { res.status(400).json({ success: false, message: error.message }); }
 });
 router.delete("/:slug/staff/:userId", requireAuth, async (req, res) => {
   try {
-    if (!globalAdmin(req.user)) return res.status(403).json({ success: false, message: "Only platform administrators can remove department staff" });
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can remove staff" });
+    if (String(req.params.userId) === idOf(req.user)) return res.status(400).json({ success: false, message: "You cannot remove your own department access" });
+    const target = department.staff.find(item => String(item.user) === String(req.params.userId));
+    if (!target) return res.status(404).json({ success: false, message: "Staff member not found in this department" });
+    if (target.role === "department_admin" && department.staff.filter(item => item.role === "department_admin").length <= 1) return res.status(400).json({ success: false, message: "Assign another department administrator before removing the last administrator" });
     department.staff = department.staff.filter(item => String(item.user) !== String(req.params.userId));
     await department.save();
+    await department.populate("staff.user", "fullname username studentId email role active status");
     res.json({ success: true, staff: department.staff });
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
+});
+
+// Department finance: a separate point wallet, funded through the platform Paystack account.
+const financeRate = Math.max(0.01, Number(process.env.WALLET_POINT_RATE || 1));
+const financeMin = Math.max(100, Number(process.env.WALLET_MIN_FUNDING_NAIRA || 100));
+const financeMax = Math.max(financeMin, Number(process.env.WALLET_MAX_FUNDING_NAIRA || 5000000));
+const financeRef = prefix => `${prefix}-${Date.now()}-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
+async function paystackDepartmentRequest(path, options = {}) {
+  const secret = process.env.PAYSTACK_SECRET_KEY;
+  if (!secret) throw new Error("Payment processing is not configured on the server.");
+  const response = await fetch(`https://api.paystack.co${path}`, { ...options, headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", ...(options.headers || {}) } });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || !body.status) { const error = new Error(body.message || "Paystack request failed"); error.status = response.status || 502; throw error; }
+  return body.data;
+}
+async function getDepartmentWallet(departmentId) {
+  return DepartmentWallet.findOneAndUpdate({ department: departmentId }, { $setOnInsert: { department: departmentId } }, { new: true, upsert: true, setDefaultsOnInsert: true });
+}
+router.get("/:slug/finance", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can view financial records" });
+    const wallet = await getDepartmentWallet(department._id);
+    const page = Math.max(1, Number.parseInt(req.query.page || "1", 10));
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit || "30", 10)));
+    const [transactions, transactionCount, funded, students, courses, exams, examActivity, earnings] = await Promise.all([
+      DepartmentWalletTransaction.find({ department: department._id }).populate("recipient", "fullname username studentId").populate("initiatedBy", "fullname username").sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      DepartmentWalletTransaction.countDocuments({ department: department._id }),
+      DepartmentWalletTransaction.aggregate([{ $match: { department: department._id, type: "funding", status: "successful" } }, { $group: { _id: null, total: { $sum: "$amountNaira" } } }]),
+      User.countDocuments({ department: department._id, userType: "student" }),
+      Course.countDocuments({ departmentId: department._id }),
+      ExamSet.countDocuments({ departmentId: department._id }),
+      ExamSet.aggregate([{ $match: { departmentId: department._id } }, { $group: { _id: null, attempts: { $sum: { $ifNull: ["$attemptSummary.attempts", 0] } } } }]),
+      DepartmentWalletTransaction.aggregate([{ $match: { department: department._id, type: "staff_earning", status: "successful" } }, { $group: { _id: null, total: { $sum: "$amountNaira" }, count: { $sum: 1 } } }])
+    ]);
+    const withdrawals = await DepartmentWalletWithdrawal.find({ department: department._id }).sort({ createdAt: -1 }).limit(50).lean();
+    res.json({ success: true, wallet, payoutAccount: wallet.payoutAccount || null, dedicatedAccount: publicDepartmentDedicatedAccount(wallet.dedicatedAccount), stats: { balancePoints: Number(wallet.balancePoints || 0), withdrawableBalanceNaira: Number(wallet.withdrawableBalanceNaira || 0), totalFundedNaira: Number(funded[0]?.total || 0), totalEarningsNaira: Number(earnings[0]?.total || 0), totalWithdrawnNaira: Number(wallet.totalWithdrawnNaira || 0), students, courses, examinations: exams, examAttempts: Number(examActivity[0]?.attempts || 0), attributedCreatorEarningsNaira: Number(earnings[0]?.total || 0), attributedCreatorEarningTransactions: Number(earnings[0]?.count || 0) }, transactions, withdrawals, pagination: { page, limit, total: transactionCount } });
+  } catch (error) { res.status(500).json({ success: false, message: error.message || "Unable to load department finance" }); }
+});
+function publicDepartmentDedicatedAccount(account) {
+  if (!account) return null;
+  return { accountName: account.accountName || "", accountNumber: account.accountNumber || "", bankName: account.bankName || "", bankSlug: account.bankSlug || "", currency: account.currency || "NGN", active: Boolean(account.active), assigned: Boolean(account.assigned), createdAt: account.createdAt || null };
+}
+router.post("/:slug/finance/fund/initialize", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can fund this wallet" });
+    const amount = Math.round(Number(req.body.amount) * 100) / 100;
+    if (!Number.isFinite(amount) || amount < financeMin || amount > financeMax) return res.status(400).json({ success: false, message: `Funding amount must be between ₦${financeMin.toLocaleString()} and ₦${financeMax.toLocaleString()}` });
+    const user = await User.findById(idOf(req.user)).select("email fullname username");
+    if (!user?.email) return res.status(400).json({ success: false, message: "Your staff account must have an email address to fund the department wallet" });
+    const wallet = await getDepartmentWallet(department._id);
+    const reference = financeRef("DEPT-FUND");
+    const tx = await DepartmentWalletTransaction.create({ department: department._id, wallet: wallet._id, type: "funding", direction: "credit", amountNaira: amount, points: Math.floor(amount * financeRate), reference, initiatedBy: user._id, status: "pending", description: `Department wallet funding — ${department.name}` });
+    try {
+      const payment = await paystackDepartmentRequest("/transaction/initialize", { method: "POST", body: JSON.stringify({ email: user.email, amount: Math.round(amount * 100), currency: "NGN", reference, callback_url: `${(process.env.FRONTEND_ORIGIN || "https://examguard.com.ng").replace(/\/$/, "")}/admin?department=${encodeURIComponent(department.slug)}&finance=verify&reference=${encodeURIComponent(reference)}`, metadata: { purpose: "department_wallet_funding", departmentId: String(department._id), departmentWalletId: String(wallet._id), departmentWalletTransactionId: String(tx._id), initiatedBy: String(user._id) } }) });
+      tx.metadata = { accessCode: payment.access_code }; await tx.save();
+      res.json({ success: true, reference, authorization_url: payment.authorization_url, authorizationUrl: payment.authorization_url, access_code: payment.access_code, amount, points: tx.points });
+    } catch (error) { tx.status = "failed"; tx.metadata = { initializationError: error.message }; await tx.save(); throw error; }
+  } catch (error) { res.status(error.status || 500).json({ success: false, message: error.message || "Unable to initialize department funding" }); }
+});
+router.post("/:slug/finance/fund/verify", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can verify funding" });
+    const reference = clean(req.body.reference);
+    const tx = await DepartmentWalletTransaction.findOne({ department: department._id, reference, type: "funding" });
+    if (!tx) return res.status(404).json({ success: false, message: "Department funding transaction not found" });
+    if (tx.status === "successful") return res.json({ success: true, alreadyProcessed: true, wallet: await getDepartmentWallet(department._id), transaction: tx });
+    const verified = await paystackDepartmentRequest(`/transaction/verify/${encodeURIComponent(reference)}`);
+    if (verified.status !== "success" || Math.round(Number(verified.amount)) !== Math.round(Number(tx.amountNaira) * 100) || String(verified.currency).toUpperCase() !== "NGN" || String(verified.metadata?.departmentId) !== String(department._id)) return res.status(400).json({ success: false, message: "Payment could not be verified against this department funding request" });
+    const session = await mongoose.startSession();
+    try { await session.withTransaction(async () => { const fresh = await DepartmentWalletTransaction.findOne({ _id: tx._id, status: "pending" }).session(session); if (!fresh) return; const wallet = await DepartmentWallet.findById(fresh.wallet).session(session); if (!wallet) throw new Error("Department wallet not found"); wallet.balancePoints += fresh.points; wallet.totalFundedNaira += fresh.amountNaira; wallet.totalPointsIssued += fresh.points; await wallet.save({ session }); fresh.status = "successful"; fresh.completedAt = new Date(); fresh.metadata = { ...(fresh.metadata || {}), paystackTransactionId: verified.id, channel: verified.channel }; await fresh.save({ session }); }); } finally { await session.endSession(); }
+    res.json({ success: true, message: "Department wallet funded successfully", wallet: await getDepartmentWallet(department._id), transaction: await DepartmentWalletTransaction.findById(tx._id) });
+  } catch (error) { res.status(error.status || 500).json({ success: false, message: error.message || "Unable to verify department funding" }); }
+});
+// Create or retrieve a department-owned Paystack dedicated virtual account.
+router.get("/:slug/finance/banks", requireAuth, async (req,res)=>{
+  try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!(await membership(req,department,["department_admin"])))return res.status(403).json({success:false,message:"Only department administrators can manage payout details"}); const banks=await paystackDepartmentRequest("/bank?currency=NGN&perPage=300"); return res.json({success:true,banks:(banks||[]).map(b=>({name:b.name,code:b.code,slug:b.slug}))}); }
+  catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to load banks"});}
+});
+router.get("/:slug/finance/dedicated-account", requireAuth, async (req, res) => {
+  try { const department = await getDepartment(req.params.slug); if (!department) return res.status(404).json({ success:false, message:"Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success:false, message:"Only department administrators can access the department bank account" });
+    const wallet = await getDepartmentWallet(department._id); return res.json({ success:true, account: publicDepartmentDedicatedAccount(wallet.dedicatedAccount), accountReady:Boolean(wallet.dedicatedAccount?.accountNumber && wallet.dedicatedAccount?.active) });
+  } catch (error) { return res.status(500).json({ success:false, message:error.message || "Unable to load department account" }); }
+});
+router.post("/:slug/finance/dedicated-account", requireAuth, async (req, res) => {
+  let lockAcquired = false;
+  try { const department = await getDepartment(req.params.slug); if (!department) return res.status(404).json({ success:false, message:"Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success:false, message:"Only department administrators can create the department bank account" });
+    if (req.body?.consent !== true) return res.status(400).json({ success:false, message:"Please confirm authorization to create a dedicated account for this department." });
+    const wallet = await getDepartmentWallet(department._id);
+    if (wallet.dedicatedAccount?.accountNumber && wallet.dedicatedAccount.active) return res.json({ success:true, alreadyAssigned:true, account:publicDepartmentDedicatedAccount(wallet.dedicatedAccount) });
+    const departmentAdminProfile = await User.findById(idOf(req.user)).select("email phone phoneNumber mobile").lean();
+    const email = clean(department.contactEmail || departmentAdminProfile?.email || req.user.email).toLowerCase();
+    const phoneRaw = clean(department.contactPhone || departmentAdminProfile?.phone || departmentAdminProfile?.phoneNumber || departmentAdminProfile?.mobile || req.user.phone || req.user.phoneNumber);
+    const phoneDigits = phoneRaw.replace(/\D/g, ""); const phone = phoneDigits.length === 11 && phoneDigits.startsWith("0") ? `+234${phoneDigits.slice(1)}` : phoneDigits.length === 13 && phoneDigits.startsWith("234") ? `+${phoneDigits}` : phoneRaw.startsWith("+") && phoneDigits.length >= 10 ? `+${phoneDigits}` : "";
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ success:false, message:"Add a valid department contact email before creating its dedicated account." });
+    if (!phone) return res.status(400).json({ success:false, message:"Add a valid Nigerian department contact phone number before creating its dedicated account." });
+    const now = new Date(); const locked = await DepartmentWallet.findOneAndUpdate({ _id:wallet._id, $or:[{dedicatedAccountCreationLockUntil:{$exists:false}},{dedicatedAccountCreationLockUntil:null},{dedicatedAccountCreationLockUntil:{$lt:now}}] },{$set:{dedicatedAccountCreationLockUntil:new Date(Date.now()+180000)}},{new:true});
+    if (!locked) return res.status(409).json({ success:false, message:"A dedicated account request is already processing. Refresh shortly." }); lockAcquired = true;
+    const split = String(department.name || "Department").trim().split(/\s+/); const firstName = split.pop() || "Department"; const lastName = split.join(" ") || firstName;
+    const metadata = { examcompassDepartmentId:String(department._id), examcompassDepartmentWalletId:String(wallet._id), purpose:"department_wallet_funding" };
+    let customer = null; if (locked.paystackCustomerCode) { try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(locked.paystackCustomerCode)}`); } catch (e) { if (e.status !== 404) throw e; } }
+    if (!customer) { try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(email)}`); } catch (e) { if (e.status !== 404) throw e; } }
+    if (customer?.customer_code) { const mapped = customer.metadata?.examcompassDepartmentId; if ((mapped && String(mapped) !== String(department._id)) || customer.metadata?.examcompassUserId || customer.metadata?.purpose === "student_wallet_funding") { const e = new Error("This Paystack customer is already linked to another ExamCompass wallet. Use a unique department contact email."); e.status=409; throw e; } customer = { ...customer, ...await paystackDepartmentRequest(`/customer/${encodeURIComponent(customer.customer_code)}`,{method:"PUT",body:JSON.stringify({first_name:firstName,last_name:lastName,phone,metadata})}) }; }
+    else customer = await paystackDepartmentRequest("/customer",{method:"POST",body:JSON.stringify({email,first_name:firstName,last_name:lastName,phone,metadata})});
+    if (!customer?.customer_code) throw new Error("Paystack did not return a valid department customer code.");
+    let dva = customer.dedicated_account; if (!(dva?.account_number && dva?.active && dva?.assigned)) { const body={customer:customer.customer_code,first_name:firstName,last_name:lastName,phone}; if (String(process.env.PAYSTACK_SECRET_KEY||"").startsWith("sk_test_")) body.preferred_bank="test-bank"; dva=await paystackDepartmentRequest("/dedicated_account",{method:"POST",body:JSON.stringify(body)}); }
+    if (!dva?.account_number || !dva?.account_name || !(dva.active===true || Number(dva.active)===1)) throw new Error("Paystack did not return an active dedicated account for this department.");
+    const account={id:Number(dva.id)||undefined,accountName:String(dva.account_name),accountNumber:String(dva.account_number),bankName:String(dva.bank?.name||""),bankSlug:String(dva.bank?.slug||dva.bank?.name||"").toLowerCase().replace(/\s+/g,"-"),currency:String(dva.currency||"NGN").toUpperCase(),active:true,assigned:Boolean(dva.assigned),createdAt:dva.created_at?new Date(dva.created_at):new Date(),consentAt:new Date(),consentedBy:idOf(req.user)};
+    await DepartmentWallet.updateOne({_id:wallet._id},{$set:{paystackCustomerCode:String(customer.customer_code),dedicatedAccount:account},$unset:{dedicatedAccountCreationLockUntil:""}}); lockAcquired=false;
+    return res.status(201).json({success:true,account:publicDepartmentDedicatedAccount(account),message:"The department dedicated bank account is ready."});
+  } catch(error) { if(lockAcquired) await DepartmentWallet.updateOne({department:(await getDepartment(req.params.slug))?._id},{$unset:{dedicatedAccountCreationLockUntil:""}}).catch(()=>{}); return res.status(error.status||502).json({success:false,message:error.message||"Unable to create department dedicated account"}); }
+});
+async function resolveDepartmentPayoutAccount(req, department) {
+  const accountNumber=clean(req.body.accountNumber).replace(/\D/g,""); const bankCode=clean(req.body.bankCode);
+  if(!/^\d{10}$/.test(accountNumber)||!bankCode) throw Object.assign(new Error("A valid 10-digit account number and bank are required"),{status:400});
+  const resolved=await paystackDepartmentRequest(`/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`);
+  if(!resolved.account_name) throw Object.assign(new Error("Paystack could not verify this bank account"),{status:400});
+  return {bankCode,bankName:clean(req.body.bankName)||bankCode,accountNumber,accountName:String(resolved.account_name).trim()};
+}
+// Verification is deliberately separate from saving: the admin must confirm the returned name.
+router.post("/:slug/finance/payout-account/verify", requireAuth, async (req,res)=>{
+  try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!(await membership(req,department,["department_admin"])))return res.status(403).json({success:false,message:"Only department administrators can update payout details"});
+    const verified=await resolveDepartmentPayoutAccount(req,department); return res.json({success:true,accountName:verified.accountName,bankName:verified.bankName,accountNumberLast4:verified.accountNumber.slice(-4)});
+  } catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to verify payout account"});}
+});
+router.post("/:slug/finance/payout-account/save", requireAuth, async (req,res)=>{
+  try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!(await membership(req,department,["department_admin"])))return res.status(403).json({success:false,message:"Only department administrators can update payout details"});
+    if(req.body?.confirm!==true || !clean(req.body.confirmedAccountName)) return res.status(400).json({success:false,message:"Please confirm the verified account name before saving."});
+    const verified=await resolveDepartmentPayoutAccount(req,department); if(verified.accountName.toLowerCase()!==clean(req.body.confirmedAccountName).toLowerCase())return res.status(409).json({success:false,message:"The verified account name has changed. Please verify it again."});
+    const wallet=await getDepartmentWallet(department._id); wallet.payoutAccount={...verified,verified:true,verifiedAt:new Date(),updatedAt:new Date()}; await wallet.save(); return res.json({success:true,payoutAccount:wallet.payoutAccount,message:"Department payout account saved."});
+  } catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to save payout account"});}
+});
+// Legacy endpoint now verifies only; it no longer saves without explicit confirmation.
+router.post("/:slug/finance/payout-account", requireAuth, async (req,res)=>{
+  try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!(await membership(req,department,["department_admin"])))return res.status(403).json({success:false,message:"Only department administrators can update payout details"}); const verified=await resolveDepartmentPayoutAccount(req,department); return res.json({success:true,accountName:verified.accountName,requiresConfirmation:true,message:"Account verified. Confirm the account name before saving."}); }
+  catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to verify payout account"});}
+});
+router.post("/:slug/finance/withdraw", requireAuth, async(req,res)=>{
+  const session=await mongoose.startSession(); try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!(await membership(req,department,["department_admin"])))return res.status(403).json({success:false,message:"Only department administrators can request withdrawals"});
+    const amount=Math.round(Number(req.body.amount)*100)/100; const min=Math.max(500,Number(process.env.WALLET_MIN_WITHDRAWAL_NAIRA||500)); if(!Number.isFinite(amount)||amount<min)return res.status(400).json({success:false,message:`Minimum withdrawal is ₦${min.toLocaleString()}`});
+    const earnedRows=await DepartmentWalletTransaction.aggregate([{ $match:{department:department._id,type:"staff_earning",status:"successful"} },{ $group:{_id:null,total:{$sum:"$amountNaira"}} }]); const totalEarned=Number(earnedRows[0]?.total||0); if(amount>totalEarned)return res.status(400).json({success:false,message:`Withdrawal cannot exceed total earned income of ₦${totalEarned.toLocaleString("en-NG")}.`});
+    let withdrawal; await session.withTransaction(async()=>{const wallet=await DepartmentWallet.findOne({department:department._id}).session(session); if(!wallet?.payoutAccount?.verified)return Object.assign(new Error("Verify the department payout bank account before requesting a withdrawal."),{status:400}); if(Number(wallet.withdrawableBalanceNaira||0)<amount)return Object.assign(new Error("Insufficient department withdrawable balance."),{status:402}); wallet.withdrawableBalanceNaira=Math.round((wallet.withdrawableBalanceNaira-amount)*100)/100; await wallet.save({session}); const reference=financeRef("DEPT-WD"); [withdrawal]=await DepartmentWalletWithdrawal.create([{department:department._id,wallet:wallet._id,amount,status:"pending",reference,payoutAccount:wallet.payoutAccount,requestedBy:idOf(req.user)}],{session}); await DepartmentWalletTransaction.create([{department:department._id,wallet:wallet._id,type:"withdrawal",direction:"debit",amountNaira:amount,points:0,reference,status:"pending",initiatedBy:idOf(req.user),description:"Department withdrawal request",metadata:{withdrawalId:String(withdrawal._id)}}],{session}); });
+    return res.status(201).json({success:true,message:"Department withdrawal request submitted.",withdrawal});
+  }catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to submit withdrawal request"});}finally{await session.endSession();}
+});
+router.patch("/:slug/finance/withdrawals/:withdrawalId/process", requireAuth, async(req,res)=>{
+  const session=await mongoose.startSession(); try { const department=await getDepartment(req.params.slug); if(!department)return res.status(404).json({success:false,message:"Department not found"}); if(!globalAdmin(req.user))return res.status(403).json({success:false,message:"Platform administrator access required"});
+    const status=clean(req.body.status).toLowerCase(); if(!["processing","paid","rejected","failed"].includes(status))return res.status(400).json({success:false,message:"Invalid withdrawal status"});
+    let updated; await session.withTransaction(async()=>{const withdrawal=await DepartmentWalletWithdrawal.findOne({_id:req.params.withdrawalId,department:department._id}).session(session); if(!withdrawal)throw Object.assign(new Error("Department withdrawal request not found"),{status:404}); if(["paid","rejected","failed"].includes(withdrawal.status))throw Object.assign(new Error("This withdrawal request has already been finalised"),{status:409}); withdrawal.status=status; withdrawal.adminNote=clean(req.body.adminNote); if(["paid","rejected","failed"].includes(status))withdrawal.processedAt=new Date(); await withdrawal.save({session}); const tx=await DepartmentWalletTransaction.findOne({department:department._id,reference:withdrawal.reference,type:"withdrawal"}).session(session); if(tx){tx.status=status; tx.metadata={...(tx.metadata||{}),adminNote:withdrawal.adminNote}; if(status==="paid")tx.completedAt=new Date(); await tx.save({session});} if(status==="paid"){const paidWallet=await DepartmentWallet.findById(withdrawal.wallet).session(session); paidWallet.totalWithdrawnNaira=Math.round((Number(paidWallet.totalWithdrawnNaira||0)+Number(withdrawal.amount))*100)/100; await paidWallet.save({session});} if(["rejected","failed"].includes(status)){const wallet=await DepartmentWallet.findById(withdrawal.wallet).session(session); wallet.withdrawableBalanceNaira=Math.round((Number(wallet.withdrawableBalanceNaira||0)+Number(withdrawal.amount))*100)/100; await wallet.save({session}); await DepartmentWalletTransaction.create([{department:department._id,wallet:wallet._id,type:"withdrawal_reversal",direction:"credit",amountNaira:withdrawal.amount,points:0,reference:financeRef("DEPT-WD-REV"),status:"successful",description:`Reversal of ${status} department withdrawal`,metadata:{withdrawalId:String(withdrawal._id),originalReference:withdrawal.reference}}],{session});} updated=withdrawal; });
+    return res.json({success:true,message:`Department withdrawal marked ${status}.`,withdrawal:updated});
+  }catch(error){return res.status(error.status||500).json({success:false,message:error.message||"Unable to process department withdrawal"});}finally{await session.endSession();}
+});
+router.post("/:slug/finance/transfer", requireAuth, async (req, res) => {
+  const session = await mongoose.startSession();
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can transfer credit points" });
+    const points = Math.floor(Number(req.body.points));
+    const key = clean(req.body.userId);
+    if (!Number.isSafeInteger(points) || points <= 0 || points > 10000000 || !key) return res.status(400).json({ success: false, message: "Enter a valid recipient username/User ID and positive whole-number credit points" });
+    const recipient = await User.findOne({ $or: [{ username: key }, { studentId: key }] }).select("_id fullname username studentId department userType active status");
+    if (!recipient) return res.status(404).json({ success: false, message: "Recipient account not found" });
+    if (recipient.active === false || recipient.status === "banned") return res.status(400).json({ success: false, message: "This recipient account is not active" });
+    const departmentMatch = String(recipient.department?._id || recipient.department || "") === String(department._id);
+    const staffMatch = (department.staff || []).some(item => String(item.user) === String(recipient._id));
+    if (!departmentMatch && !staffMatch) return res.status(403).json({ success: false, message: "This user is not verified as belonging to this department" });
+    await session.withTransaction(async () => {
+      const wallet = await DepartmentWallet.findOne({ department: department._id }).session(session);
+      if (!wallet || wallet.balancePoints < points) { const err = new Error("Insufficient department credit-point balance"); err.status = 402; throw err; }
+      wallet.balancePoints -= points; wallet.totalPointsTransferred += points; await wallet.save({ session });
+      const currentRecipient = await User.findById(recipient._id).session(session).select("department");
+      const stillInDepartment = String(currentRecipient?.department?._id || currentRecipient?.department || "") === String(department._id) || (department.staff || []).some(item => String(item.user) === String(recipient._id));
+      if (!stillInDepartment) throw new Error("Recipient department membership changed. Refresh and try again.");
+      await User.updateOne({ _id: recipient._id }, { $inc: { creditPoints: points } }, { session });
+      await DepartmentWalletTransaction.create([{ department: department._id, wallet: wallet._id, type: "credit_transfer", direction: "debit", points, reference: financeRef("DEPT-TRANSFER"), initiatedBy: idOf(req.user), recipient: recipient._id, status: "successful", completedAt: new Date(), description: `Credit points transferred to ${recipient.fullname || recipient.username}`, metadata: { recipientUsername: recipient.username, recipientUserId: recipient.studentId || recipient.username } }], { session });
+    });
+    res.json({ success: true, message: `${points.toLocaleString()} credit points transferred to ${recipient.fullname || recipient.username}`, wallet: await DepartmentWallet.findOne({ department: department._id }), recipient: { fullname: recipient.fullname, username: recipient.username, studentId: recipient.studentId } });
+  } catch (error) { res.status(error.status || 500).json({ success: false, message: error.message || "Unable to transfer credit points" }); }
+  finally { await session.endSession(); }
 });
 
 // Department-owned course catalogue. Every course is scoped by department, level, semester and session.
@@ -340,7 +567,7 @@ router.get("/:slug/courses", requireAuth, async (req, res) => {
     res.json({ success: true, courses });
   } catch (error) { res.status(500).json({ success: false, message: "Unable to load courses" }); }
 });
-router.post("/:slug/courses", requireAuth, async (req, res) => {
+router.post("/:slug/courses", requireAuth, resourceUpload.any(), async (req, res) => {
   try {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
@@ -350,18 +577,62 @@ router.post("/:slug/courses", requireAuth, async (req, res) => {
     if (!courseCode || !title) return res.status(400).json({ success: false, message: "Course code and title are required" });
     let topics = req.body.topics || [];
     if (typeof topics === "string") topics = JSON.parse(topics);
-    if (!Array.isArray(topics) || topics.length > 200) return res.status(400).json({ success: false, message: "Topics must be a list of up to 200 items" });
-    topics = topics.map((topic, index) => ({
-      title: clean(topic?.title).slice(0, 220), order: Number(topic?.order ?? index + 1),
-      description: clean(topic?.description).slice(0, 5000), content: String(topic?.content || "").slice(0, 50000),
-      objectives: Array.isArray(topic?.objectives) ? topic.objectives.map(x => clean(x).slice(0, 500)).filter(Boolean).slice(0, 30) : [],
-      resources: Array.isArray(topic?.resources) ? topic.resources.slice(0, 50).map(r => ({ title: clean(r?.title).slice(0, 220), type: clean(r?.type).slice(0, 40), url: clean(r?.url), description: clean(r?.description).slice(0, 2000) })) : []
-    })).filter(topic => topic.title);
+    if (!Array.isArray(topics) || topics.length > 200) return res.status(400).json({ success: false, message: "Add no more than 200 course topics" });
+    const uploadedFiles = req.files || [];
+    topics = topics.map((topic, index) => {
+      const attachment = uploadedFiles.find(file => file.fieldname === topic.fileField);
+      const resources = Array.isArray(topic.resources) ? topic.resources.slice(0, 50).map(r => ({ title: clean(r?.title).slice(0, 220), type: clean(r?.type).slice(0, 40), url: clean(r?.url), description: clean(r?.description).slice(0, 2000) })) : [];
+      if (attachment?.publicUrl) resources.push({ title: attachment.originalname, type: attachment.mimetype || "document", url: attachment.publicUrl, description: "Course topic attachment" });
+      return { title: clean(topic?.title).slice(0, 220), order: Number(topic?.order ?? index + 1), description: clean(topic?.description).slice(0, 5000), content: String(topic?.content || "").slice(0, 50000), objectives: Array.isArray(topic?.objectives) ? topic.objectives.map(x => clean(x).slice(0, 500)).filter(Boolean).slice(0, 30) : [], resources };
+    }).filter(topic => topic.title);
     const filter = { departmentId: department._id, courseCode, level: clean(req.body.level), semester: clean(req.body.semester), academicYear: clean(req.body.academicYear) };
-    const update = { ...filter, title, description: clean(req.body.description), creditUnits: Math.max(0, Math.min(12, Number(req.body.creditUnits) || 0)), topics, published: req.body.published !== false, visibility: "department", department: department.name, faculty: String(department.faculty || ""), createdBy: req.user._id || req.user.id };
+    const update = { ...filter, title, description: clean(req.body.description), creditUnits: Math.max(0, Math.min(12, Number(req.body.creditUnits) || 0)), topics, published: String(req.body.published).toLowerCase() === "true" || req.body.published === true, visibility: "department", department: department.name, faculty: String(department.faculty || ""), createdBy: req.user._id || req.user.id };
     const course = await Course.findOneAndUpdate(filter, { $set: update }, { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true });
     res.status(201).json({ success: true, course });
   } catch (error) { res.status(400).json({ success: false, message: error.message || "Unable to save course" }); }
+});
+
+// Update and delete a department-owned course, including its nested topic outline.
+router.patch("/:slug/courses/:courseId", requireAuth, resourceUpload.any(), async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin", "editor"]))) return res.status(403).json({ success: false, message: "Only department admins and editors can manage courses" });
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.courseId))) return res.status(400).json({ success: false, message: "Invalid course ID" });
+    const course = await Course.findOne({ _id: req.params.courseId, departmentId: department._id });
+    if (!course) return res.status(404).json({ success: false, message: "Course not found in this department" });
+    const fields = ["courseCode", "title", "description", "level", "semester", "academicYear", "creditUnits", "published"];
+    for (const field of fields) if (Object.hasOwn(req.body, field)) course[field] = field === "courseCode" ? clean(req.body[field]).toUpperCase() : field === "creditUnits" ? Math.max(0, Math.min(12, Number(req.body[field]) || 0)) : field === "published" ? String(req.body[field]).toLowerCase() === "true" || req.body[field] === true : req.body[field];
+    if (!course.courseCode || !course.title) return res.status(400).json({ success: false, message: "Course code and title are required" });
+    if (Object.hasOwn(req.body, "topics")) {
+      let topics = req.body.topics;
+      if (typeof topics === "string") topics = JSON.parse(topics);
+      if (!Array.isArray(topics) || topics.length > 200) return res.status(400).json({ success: false, message: "Add no more than 200 course topics" });
+      const uploadedFiles = req.files || [];
+      const previousTopics = course.topics || [];
+      course.topics = topics.map((topic, index) => {
+        const old = previousTopics.find(item => clean(item.title).toLowerCase() === clean(topic?.title).toLowerCase());
+        const attachment = uploadedFiles.find(file => file.fieldname === topic.fileField);
+        const resources = Array.isArray(topic.resources) ? topic.resources.slice(0, 50).map(r => ({ title: clean(r?.title).slice(0, 220), type: clean(r?.type).slice(0, 40), url: clean(r?.url), description: clean(r?.description).slice(0, 2000) })) : (old?.resources || []);
+        if (attachment?.publicUrl) resources.push({ title: attachment.originalname, type: attachment.mimetype || "document", url: attachment.publicUrl, description: "Course topic attachment" });
+        return { title: clean(topic?.title).slice(0, 220), order: Number(topic?.order ?? index + 1), description: clean(topic?.description).slice(0, 5000), content: String(topic?.content || "").slice(0, 50000), objectives: Array.isArray(topic?.objectives) ? topic.objectives.map(x => clean(x).slice(0, 500)).filter(Boolean).slice(0, 30) : [], resources };
+      }).filter(topic => topic.title);
+    }
+    const duplicate = await Course.findOne({ _id: { $ne: course._id }, departmentId: department._id, courseCode: course.courseCode, level: course.level, semester: course.semester, academicYear: course.academicYear }).select("_id").lean();
+    if (duplicate) return res.status(409).json({ success: false, message: "A course with this code, level, semester and session already exists" });
+    await course.save();
+    res.json({ success: true, course });
+  } catch (error) { res.status(400).json({ success: false, message: error.message || "Unable to update course" }); }
+});
+router.delete("/:slug/courses/:courseId", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin", "editor"]))) return res.status(403).json({ success: false, message: "Only department admins and editors can delete courses" });
+    const result = await Course.deleteOne({ _id: req.params.courseId, departmentId: department._id });
+    if (!result.deletedCount) return res.status(404).json({ success: false, message: "Course not found in this department" });
+    res.json({ success: true, message: "Course and its topic outline deleted" });
+  } catch (error) { res.status(400).json({ success: false, message: error.message }); }
 });
 
 // Create/update/delete academic content metadata. Lecturers may manage resources; editors/admins may manage all types.
@@ -371,7 +642,7 @@ router.post("/:slug/content", requireAuth, resourceUpload.single("file"), async 
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
     if (!(await membership(req, department, ["department_admin", "lecturer", "editor"]))) return res.status(403).json({ success: false, message: "Insufficient department permissions" });
     const { type, title } = req.body;
-    const allowedTypes = ["note", "resource", "video", "past_question", "link"];
+    const allowedTypes = ["note", "resource", "video", "audio", "image", "past_question", "link"];
     if (!allowedTypes.includes(type) || !clean(title)) return res.status(400).json({ success: false, message: "Valid content type and title are required" });
     const file = req.file;
     const uploadedUrl = file?.publicUrl || "";
@@ -380,21 +651,28 @@ router.post("/:slug/content", requireAuth, resourceUpload.single("file"), async 
       courseCode: clean(req.body.courseCode), topic: clean(req.body.topic), level: clean(req.body.level), semester: clean(req.body.semester),
       academicYear: clean(req.body.academicYear), url: clean(req.body.url), fileUrl: uploadedUrl || clean(req.body.fileUrl),
       fileName: file?.originalname || "", fileMime: file?.mimetype || "", fileSize: file?.size || 0,
-      mediaType: file ? (file.mimetype.startsWith("video/") ? "video" : file.mimetype.startsWith("audio/") ? "audio" : file.mimetype.startsWith("image/") ? "image" : "document") : "link",
+      mediaType: file ? (file.mimetype.startsWith("video/") ? "video" : file.mimetype.startsWith("audio/") ? "audio" : file.mimetype.startsWith("image/") ? "image" : "document") : (allowedTypes.includes(type) && ["audio", "image", "video"].includes(type) ? type : "link"),
       published: String(req.body.published).toLowerCase() === "true", createdBy: req.user._id || req.user.id
     });
     res.status(201).json({ success: true, content: item });
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
 });
-router.patch("/:slug/content/:contentId", requireAuth, async (req, res) => {
+router.patch("/:slug/content/:contentId", requireAuth, resourceUpload.single("file"), async (req, res) => {
   try {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
     if (!(await membership(req, department, ["department_admin", "lecturer", "editor"]))) return res.status(403).json({ success: false, message: "Insufficient department permissions" });
     const item = await DepartmentContent.findOne({ _id: req.params.contentId, departmentId: department._id });
     if (!item) return res.status(404).json({ success: false, message: "Content not found in this department" });
-    const fields = ["title", "description", "courseCode", "topic", "level", "semester", "academicYear", "url", "fileUrl", "published"];
-    for (const field of fields) if (Object.hasOwn(req.body, field)) item[field] = req.body[field];
+    const fields = ["type", "title", "description", "courseCode", "topic", "level", "semester", "academicYear", "url", "fileUrl", "published"];
+    for (const field of fields) if (Object.hasOwn(req.body, field)) item[field] = field === "published" ? String(req.body[field]).toLowerCase() === "true" || req.body[field] === true : req.body[field];
+    if (req.file) {
+      item.fileUrl = req.file.publicUrl || item.fileUrl;
+      item.fileName = req.file.originalname || item.fileName;
+      item.fileMime = req.file.mimetype || item.fileMime;
+      item.fileSize = req.file.size || item.fileSize;
+      item.mediaType = req.file.mimetype?.startsWith("video/") ? "video" : req.file.mimetype?.startsWith("audio/") ? "audio" : req.file.mimetype?.startsWith("image/") ? "image" : "document";
+    }
     item.updatedBy = req.user._id || req.user.id;
     await item.save();
     res.json({ success: true, content: item });
@@ -472,6 +750,20 @@ router.post("/:slug/examinations/:examId/attach", requireAuth, async (req, res) 
     exam.departmentId = department._id;
     await exam.save();
     res.json({ success: true, examination: exam });
+  } catch (error) { res.status(400).json({ success: false, message: error.message }); }
+});
+
+// Remove an examination from this department without deleting the central exam or its questions.
+router.delete("/:slug/examinations/:examId", requireAuth, async (req, res) => {
+  try {
+    const department = await getDepartment(req.params.slug);
+    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!(await membership(req, department, ["department_admin", "editor"]))) return res.status(403).json({ success: false, message: "Only department admins and editors can remove examinations" });
+    const exam = await ExamSet.findOne({ _id: req.params.examId, departmentId: department._id });
+    if (!exam) return res.status(404).json({ success: false, message: "Examination not found in this department" });
+    exam.departmentId = null;
+    await exam.save();
+    res.json({ success: true, message: "Examination removed from this department" });
   } catch (error) { res.status(400).json({ success: false, message: error.message }); }
 });
 
