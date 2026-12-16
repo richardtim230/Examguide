@@ -48,6 +48,16 @@ const DepartmentSchema = new mongoose.Schema({
   contactEmail: { type: String, default: "" },
   contactPhone: { type: String, default: "" },
   website: { type: String, default: "" },
+  socialLinks: {
+    instagram: { type: String, trim: true, maxlength: 500, default: "" },
+    facebook: { type: String, trim: true, maxlength: 500, default: "" },
+    x: { type: String, trim: true, maxlength: 500, default: "" },
+    linkedin: { type: String, trim: true, maxlength: 500, default: "" },
+    tiktok: { type: String, trim: true, maxlength: 500, default: "" },
+    youtube: { type: String, trim: true, maxlength: 500, default: "" },
+    telegram: { type: String, trim: true, maxlength: 500, default: "" },
+    whatsapp: { type: String, trim: true, maxlength: 500, default: "" }
+  },
   published: { type: Boolean, default: true, index: true },
   staff: { type: [DepartmentStaffSchema], default: [] },
   pendingStaffInvitations: [{
