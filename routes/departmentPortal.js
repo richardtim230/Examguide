@@ -9,7 +9,6 @@ import Resource from "../models/Resource.js";
 import LectureNote from "../models/LectureNote.js";
 import PastQuestion from "../models/PastQuestion.js";
 import User from "../models/User.js";
-import DepartmentAgreement from "../models/DepartmentAgreement.js";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { sendEmail } from "../services/emailService.js";
@@ -19,42 +18,6 @@ import { DepartmentWallet, DepartmentWalletTransaction, DepartmentWalletWithdraw
 import { WalletTransaction } from "./wallet.js";
 
 const router = express.Router();
-
-// Increment this version whenever the legal terms change materially. Existing
-// acceptances remain in the database as an auditable historical record.
-const DEPARTMENT_AGREEMENT_VERSION = "2026-12-15-v1";
-const DEPARTMENT_AGREEMENT_TEXT = `EXAMCOMPASS AFRICA — DEPARTMENT PARTNERSHIP, PRIVACY AND TERMS AGREEMENT
-
-1. PARTIES AND PURPOSE
-This agreement is between ExamCompass Africa (the platform operator) and the institution/department identified in the acceptance certificate, acting through the authorised department administrator who signs electronically. It governs the department's use of the department portal and related services.
-
-2. PLATFORM RULES AND RESPONSIBILITIES
-The department administrator must use the portal lawfully, keep account credentials secure, ensure staff access is appropriately assigned, provide accurate departmental information, respect intellectual-property rights and applicable examination rules, and not misuse, disrupt, reverse engineer, or attempt unauthorised access to the platform. The department is responsible for the actions of staff accounts it authorises. ExamCompass Africa may restrict access where reasonably necessary for security, legal compliance, suspected fraud, or enforcement of these terms.
-
-3. PRIVACY AND DATA HANDLING
-The parties must handle personal information accessed through the platform only for legitimate academic and administrative purposes, apply appropriate access controls, keep credentials confidential, and promptly report suspected unauthorised access or data incidents. ExamCompass Africa processes platform data to provide, secure, maintain and improve the service and to meet legal obligations. The department must not export, disclose or otherwise use student or staff information beyond its authorised purposes.
-
-4. DEPARTMENT EARNINGS — FIXED ₦10 PER QUALIFYING DEBIT
-For each successful debit of a student's wallet/account for access to a qualifying test belonging to the department, ExamCompass Africa shall credit the department with exactly NGN 10 (ten naira). The earning is triggered at the moment the debit succeeds and before the test begins. The student does not need to start, complete, submit or pass the test for this departmental credit to accrue. This is a fixed amount per qualifying successful debit, not a percentage of the test price, platform revenue or any revenue-sharing percentage. A failed, reversed or unsuccessful debit does not qualify. Duplicate, fraudulent, erroneous or subsequently refunded/charged-back transactions may be adjusted in accordance with clause 7.
-
-5. DASHBOARD RECORDS AND CENTRAL COLLECTION
-Accrued departmental earnings will be reflected in the department dashboard or associated financial records. ExamCompass Africa is the central collector and collection agent for the relevant student payments. The department does not directly collect those student payments through this arrangement. Funds are collected and held centrally by ExamCompass Africa pending the applicable payout process and any permitted reserves or adjustments under this agreement.
-
-6. MONTHLY PAYOUT
-Subject to verification, accurate payout details, applicable legal requirements and the reserves/adjustments described below, departmental payouts are scheduled for the 25th day of each month. The dashboard balance is an accrued accounting record and is not a representation that every displayed amount is immediately withdrawable or that a bank transfer has already been completed. If the 25th falls on a non-business day, or processing is delayed by a payment provider, bank, compliance review or technical issue, payment may be processed on the next practicable business day.
-
-7. REFUNDS, CHARGEBACKS, FEES AND DISPUTES
-ExamCompass Africa may temporarily reserve or withhold a reasonable amount from payout to cover actual or reasonably anticipated refunds, chargebacks, transaction/payment-provider fees, disputed transactions, suspected fraud, reversals or reconciliation differences. Reserves must be accounted for and released when the relevant exposure is resolved, subject to lawful deductions and documented adjustments. Where a qualifying transaction is refunded, charged back, reversed or found invalid, the corresponding departmental credit may be reversed or adjusted. This clause does not convert the fixed NGN 10 earning into a percentage-based arrangement.
-
-8. RECORDS, SECURITY AND CHANGES
-The parties should retain relevant transaction and acceptance records. ExamCompass Africa may update platform features and these terms. A material change to this agreement will require the department administrator to review and accept the new version before continuing to use the department administration portal. Each acceptance is recorded with the administrator's typed legal name, timestamp, agreement version, unique reference and an exact snapshot of the accepted terms.
-
-9. ELECTRONIC ACCEPTANCE
-By entering their full legal name and selecting “Accept and continue”, the administrator confirms that they are authorised to accept these terms on behalf of the department, has had an opportunity to read them, and intends the typed name and recorded acceptance action to serve as their electronic signature and evidence of agreement.
-
-10. GENERAL
-This agreement should be read together with the platform Privacy Policy and Terms of Service as published by ExamCompass Africa. If any provision is held unenforceable, the remaining provisions continue to the extent permitted by law. The parties should seek clarification before accepting any term they do not understand.`;
-
 
 // Older departments were created before the portal's published flag existed.
 // Treat a missing flag as published, while continuing to hide departments
@@ -112,7 +75,7 @@ router.get("/resolve-host", async (req, res) => {
     const department = await Department.findOne({ slug, ...publicDepartmentFilter })
       .populate("faculty", "name")
       .populate("institution", "name abbreviation slug")
-      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses executives announcements published")
+      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website socialLinks courses executives announcements published")
       .lean();
     if (!department) return res.status(404).json({ success: false, message: "No published department is configured for this subdomain" });
     department.domain = `${department.slug}.${BASE_DOMAIN}`;
@@ -165,7 +128,7 @@ router.get("/:slug", async (req, res) => {
     const department = await Department.findOne({ slug: slugify(req.params.slug), ...publicDepartmentFilter })
       .populate("faculty", "name")
       .populate("institution", "name abbreviation slug")
-      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website courses executives announcements published")
+      .select("name slug faculty institution subtitle description welcomeMessage logo backgroundImage accentColor contactEmail contactPhone website socialLinks courses executives announcements published")
       .lean();
     if (!department) return res.status(404).json({ success: false, message: "Department website not found" });
     department.domain = `${department.slug}.${BASE_DOMAIN}`;
@@ -195,51 +158,12 @@ router.get("/:slug/content", async (req, res) => {
   } catch (error) { res.status(500).json({ success: false, message: "Unable to load department content" }); }
 });
 
-// Department administrator agreement status and acceptance. Lecturer/editor roles
-// are deliberately excluded; global platform admins are not asked to sign.
-router.get("/:slug/agreement", requireAuth, async (req, res) => {
-  try {
-    const department = await getDepartment(req.params.slug);
-    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
-    const role = department.staff.find(s => idOf(s.user) === idOf(req.user))?.role;
-    if (role !== "department_admin") return res.status(403).json({ success: false, message: "This agreement is only required for assigned department administrators" });
-    const accepted = await DepartmentAgreement.findOne({ department: department._id, administrator: req.user._id, version: DEPARTMENT_AGREEMENT_VERSION }).lean();
-    res.json({ success: true, required: !accepted, version: DEPARTMENT_AGREEMENT_VERSION, agreementText: DEPARTMENT_AGREEMENT_TEXT, acceptance: accepted ? { reference: accepted.reference, acceptedAt: accepted.acceptedAt, fullLegalName: accepted.fullLegalName, version: accepted.version } : null });
-  } catch (error) { console.error("Department agreement status error:", error); res.status(500).json({ success: false, message: "Unable to check department agreement" }); }
-});
-
-router.post("/:slug/agreement/accept", requireAuth, async (req, res) => {
-  try {
-    const department = await getDepartment(req.params.slug);
-    if (!department) return res.status(404).json({ success: false, message: "Department not found" });
-    const role = department.staff.find(s => idOf(s.user) === idOf(req.user))?.role;
-    if (role !== "department_admin") return res.status(403).json({ success: false, message: "Only an assigned department administrator may accept this agreement" });
-    const fullLegalName = clean(req.body?.fullLegalName).replace(/\s+/g, " ");
-    if (fullLegalName.length < 5 || fullLegalName.length > 180 || fullLegalName.split(" ").length < 2) return res.status(400).json({ success: false, message: "Enter your full legal name (at least first and last name)" });
-    const existing = await DepartmentAgreement.findOne({ department: department._id, administrator: req.user._id, version: DEPARTMENT_AGREEMENT_VERSION });
-    if (existing) return res.json({ success: true, alreadyAccepted: true, acceptance: { reference: existing.reference, acceptedAt: existing.acceptedAt, fullLegalName: existing.fullLegalName, version: existing.version } });
-    const acceptedAt = new Date();
-    const reference = `ECA-${acceptedAt.toISOString().slice(0,10).replace(/-/g,"")}-${crypto.randomBytes(5).toString("hex").toUpperCase()}`;
-    const agreementHash = crypto.createHash("sha256").update(DEPARTMENT_AGREEMENT_TEXT).digest("hex");
-    const record = await DepartmentAgreement.create({ department: department._id, administrator: req.user._id, version: DEPARTMENT_AGREEMENT_VERSION, fullLegalName, reference, acceptedAt, agreementSnapshot: DEPARTMENT_AGREEMENT_TEXT, agreementHash });
-    res.status(201).json({ success: true, acceptance: { reference: record.reference, acceptedAt: record.acceptedAt, fullLegalName: record.fullLegalName, version: record.version, agreementHash } });
-  } catch (error) {
-    if (error?.code === 11000) return res.status(409).json({ success: false, message: "This agreement version has already been accepted for this administrator. Refresh the page." });
-    console.error("Department agreement acceptance error:", error); res.status(500).json({ success: false, message: "Unable to save agreement acceptance" });
-  }
-});
-
 // Authenticated dashboard overview; department staff can only see their own site.
 router.get("/:slug/dashboard", requireAuth, async (req, res) => {
   try {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
     await department.populate("staff.user", "fullname username studentId email role active status");
-    // The public department website populates this reference, but the admin
-    // dashboard previously returned only the Institution ObjectId. Populate
-    // it here so the admin agreement, sidebar and PDF certificate can display
-    // the actual institution name as well.
-    await department.populate("institution", "name abbreviation slug");
     if (!(await membership(req, department))) return res.status(403).json({ success: false, message: "You are not assigned to this department" });
     const [contentCount, examCount, courseCount] = await Promise.all([
       DepartmentContent.countDocuments({ departmentId: department._id }),
@@ -247,8 +171,7 @@ router.get("/:slug/dashboard", requireAuth, async (req, res) => {
       Course.countDocuments({ departmentId: department._id })
     ]);
     const staffRole = department.staff.find(s => idOf(s.user) === idOf(req.user))?.role || (globalAdmin(req.user) ? "global_admin" : "");
-    const agreement = staffRole === "department_admin" ? await DepartmentAgreement.findOne({ department: department._id, administrator: req.user._id, version: DEPARTMENT_AGREEMENT_VERSION }).select("_id").lean() : null;
-    res.json({ success: true, department, permissions: { role: staffRole }, agreementRequired: staffRole === "department_admin" && !agreement, agreementVersion: DEPARTMENT_AGREEMENT_VERSION, stats: { content: contentCount, examinations: examCount, courses: courseCount, announcements: department.announcements.length } });
+    res.json({ success: true, department, permissions: { role: staffRole }, stats: { content: contentCount, examinations: examCount, courses: courseCount, announcements: department.announcements.length } });
   } catch (error) { res.status(500).json({ success: false, message: "Unable to load department dashboard" }); }
 });
 
@@ -260,6 +183,17 @@ router.patch("/:slug/settings", requireAuth, async (req, res) => {
     if (!(await membership(req, department, ["department_admin", "editor"]))) return res.status(403).json({ success: false, message: "Insufficient department permissions" });
     const fields = ["subtitle", "description", "welcomeMessage", "logo", "backgroundImage", "accentColor", "contactEmail", "contactPhone", "website", "courses", "published"];
     for (const field of fields) if (Object.hasOwn(req.body, field)) department[field] = req.body[field];
+    if (Object.hasOwn(req.body, "socialLinks")) {
+      const platforms = ["instagram", "facebook", "x", "linkedin", "tiktok", "youtube", "telegram", "whatsapp"];
+      if (!req.body.socialLinks || typeof req.body.socialLinks !== "object" || Array.isArray(req.body.socialLinks)) return res.status(400).json({ success: false, message: "Social links must be an object" });
+      const links = {};
+      for (const platform of platforms) {
+        const value = clean(req.body.socialLinks[platform] || "").slice(0, 500);
+        if (value && !/^https?:\/\//i.test(value) && !/^@?[a-z0-9._+-]{2,}$/i.test(value)) return res.status(400).json({ success: false, message: `Enter a valid ${platform} profile URL or handle` });
+        links[platform] = value;
+      }
+      department.socialLinks = links;
+    }
     if (Object.hasOwn(req.body, "executives")) {
       if (!Array.isArray(req.body.executives) || req.body.executives.length > 30) return res.status(400).json({ success: false, message: "Executives must be a list of no more than 30 profiles" });
       const allowed = ["name", "position", "email", "phone", "photo", "linkedin", "instagram", "facebook", "twitter", "tiktok", "website", "detail", "about"];
