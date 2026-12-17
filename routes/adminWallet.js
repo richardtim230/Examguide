@@ -90,6 +90,11 @@ const departmentAuditSchema = new mongoose.Schema({
 }, { timestamps: true, strict: true });
 const DepartmentAdminAudit = mongoose.models.DepartmentAdminAudit || mongoose.model('DepartmentAdminAudit', departmentAuditSchema);
 const departmentReference = prefix => `${prefix}-${Date.now()}-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+async function getOrCreateDepartmentWallet(departmentId, session) {
+  let wallet = await DepartmentWallet.findOne({ department: departmentId }).session(session);
+  if (!wallet) [wallet] = await DepartmentWallet.create([{ department: departmentId }], { session });
+  return wallet;
+}
 async function logDepartmentAction(req, departmentId, action, reason, before, after, reference, session) {
   const doc = new DepartmentAdminAudit({
     actor: actorId(req), department: departmentId, action, reason,
@@ -533,7 +538,16 @@ router.patch('/departments/:id/account-status', requireGlobalAdmin, async (req, 
       department.accountStatusChangedBy = actorId(req);
       await department.save({ session });
       after = { accountStatus: department.accountStatus, accountStatusReason: department.accountStatusReason };
-      await logDepartmentAction(req, department._id, status === 'active' ? 'department_activated' : 'department_deactivated', reason, before, after, undefined, session);
+      const wallet = await getOrCreateDepartmentWallet(department._id, session);
+      const reference = departmentReference('DPT-ACCOUNT');
+      await DepartmentWalletTransaction.create([{
+        department: department._id, wallet: wallet._id, type: 'admin_event', direction: 'credit',
+        amountNaira: 0, points: 0, reference, status: 'successful', initiatedBy: actorId(req),
+        completedAt: new Date(),
+        description: status === 'active' ? 'Department account activated by administrator' : 'Department account suspended by administrator',
+        metadata: { source: 'admin_department_finance', event: status === 'active' ? 'account_activated' : 'account_suspended', reason, before, after, balanceImpact: false }
+      }], { session });
+      await logDepartmentAction(req, department._id, status === 'active' ? 'department_activated' : 'department_deactivated', reason, before, after, reference, session);
     });
     res.json({ success: true, message: `Department account ${status === 'active' ? 'activated' : 'deactivated'}.`, accountStatus: status });
   } catch (error) {
@@ -576,6 +590,7 @@ router.post('/departments/:id/activation-fee', requireGlobalAdmin, async (req, r
         department.activationFeePaymentReference = `ADMIN-MANUAL-${departmentReference('FEE')}`;
       } else if (action === 'waive') {
         department.activationFeeWaived = true;
+        department.activationFeePaymentStatus = 'waived';
         department.activationFeeWaiverReason = reason;
         department.activationFeeWaivedAt = new Date();
         department.activationFeeWaivedBy = actorId(req);
@@ -601,7 +616,21 @@ router.post('/departments/:id/activation-fee', requireGlobalAdmin, async (req, r
         activationFeePaidAt: department.activationFeePaidAt || null,
         activationFeeWaiverReason: department.activationFeeWaiverReason || ''
       };
-      await logDepartmentAction(req, department._id, `activation_fee_${action}`, reason, before, after, department.activationFeePaymentReference, session);
+      const wallet = await getOrCreateDepartmentWallet(department._id, session);
+      const reference = departmentReference(`DPT-FEE-${action.toUpperCase()}`);
+      const feeEventLabel = action === 'mark_paid' ? 'Activation fee manually recorded as paid' : action === 'waive' ? 'Department activation fee waived' : 'Department activation fee reinstated';
+      await DepartmentWalletTransaction.create([{
+        department: department._id, wallet: wallet._id, type: 'admin_event', direction: 'credit',
+        amountNaira: 0, points: 0, reference, status: 'successful', initiatedBy: actorId(req),
+        completedAt: new Date(), description: feeEventLabel,
+        metadata: {
+          source: 'admin_department_finance', event: `activation_fee_${action}`,
+          feeAmountNaira: Number(department.activationFeeAmountNaira || 10000),
+          reason, before, after, balanceImpact: false,
+          paymentReference: action === 'mark_paid' ? department.activationFeePaymentReference : undefined
+        }
+      }], { session });
+      await logDepartmentAction(req, department._id, `activation_fee_${action}`, reason, before, after, reference, session);
     });
     res.json({ success: true, message: action === 'mark_paid' ? 'Fee recorded as manually verified and paid.' : action === 'waive' ? 'Department activation fee waived.' : 'Activation fee reinstated.', activationFee: after });
   } catch (error) {

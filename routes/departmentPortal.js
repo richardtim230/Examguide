@@ -23,13 +23,10 @@ const router = express.Router();
 // Treat a missing flag as published, while continuing to hide departments
 // that an administrator has explicitly set to published: false.
 const publicDepartmentFilter = {
-  $and: [
-    { $or: [{ published: true }, { published: { $exists: false } }] },
-    { $or: [{ accountStatus: "active" }, { accountStatus: { $exists: false } }] }
-  ]
+  $or: [{ published: true }, { published: { $exists: false } }]
 };
 const idOf = user => String(user?._id || user?.id || "");
-const globalAdmin = user => ["admin", "superadmin", "global_admin", "super_admin"].includes(String(user?.role || "").toLowerCase().replace(/[ -]+/g, "_"));
+const globalAdmin = user => ["admin", "superadmin"].includes(String(user?.role || "").toLowerCase());
 const clean = value => String(value ?? "").trim();
 const slugify = value => clean(value).toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 63).replace(/-+$/g, "");
 
@@ -40,7 +37,6 @@ async function getDepartment(ref) {
 async function membership(req, department, allowed = []) {
   if (!req.user || !department) return false;
   if (globalAdmin(req.user)) return true;
-  if (department.accountStatus === "suspended") return false;
   const entry = department.staff.find(item => idOf(item.user) === idOf(req.user));
   return Boolean(entry && (!allowed.length || allowed.includes(entry.role)));
 }
@@ -48,9 +44,7 @@ function requireAuth(req, res, next) { return authMiddleware(req, res, next); }
 
 const DEPARTMENT_ACTIVATION_FEE_NAIRA = 10000;
 const DEPARTMENT_ACTIVATION_FEE_KOBO = DEPARTMENT_ACTIVATION_FEE_NAIRA * 100;
-const departmentIsActivated = department => Boolean(
-  department?.activationFeePaid || department?.activationFeePaidAt || department?.activationFeeWaived
-);
+const departmentIsActivated = department => Boolean(department?.activationFeePaid || department?.activationFeePaidAt || department?.activationFeeWaived || department?.activationFeePaymentStatus === "waived");
 
 function activationRequiredResponse(res, department) {
   return res.status(402).json({
@@ -69,9 +63,6 @@ async function requireDepartmentActivation(req, res, next) {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
     if (globalAdmin(req.user)) return next();
-    if (department.accountStatus === "suspended") {
-      return res.status(403).json({ success: false, code: "DEPARTMENT_ACCOUNT_SUSPENDED", message: "This department account is currently deactivated. Contact platform support." });
-    }
     if (!(await membership(req, department, ["department_admin"]))) return next();
     if (!departmentIsActivated(department)) return activationRequiredResponse(res, department);
     req.department = department;
@@ -295,13 +286,8 @@ router.post("/:slug/staff/invite", requireAuth, async (req, res) => {
   try {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
-    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators and global administrators can invite staff" });
-    const invitedByGlobalAdmin = globalAdmin(req.user);
-    if (department.accountStatus === "suspended" && !invitedByGlobalAdmin) {
-      return res.status(403).json({ success: false, code: "DEPARTMENT_ACCOUNT_SUSPENDED", message: "This department account is currently deactivated. Contact platform support." });
-    }
-    // Global administrators can manage staff without requiring the department's paid activation.
-    if (!departmentIsActivated(department) && !invitedByGlobalAdmin) return activationRequiredResponse(res, department);
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can invite staff" });
+    if (!departmentIsActivated(department)) return activationRequiredResponse(res, department);
     const role = clean(req.body.role);
     if (!["department_admin", "lecturer", "editor"].includes(role)) return res.status(400).json({ success: false, message: "Choose a valid department role" });
     let user;
@@ -319,7 +305,7 @@ router.post("/:slug/staff/invite", requireAuth, async (req, res) => {
         active: false, approved: false, status: "pending", emailVerified: false,
         resetPasswordToken: crypto.createHash("sha256").update(setupToken).digest("hex"),
         resetPasswordExpires: new Date(Date.now() + 48 * 60 * 60 * 1000),
-        meta: { pendingDepartmentRole: role, pendingDepartmentActivationBypass: invitedByGlobalAdmin }
+        meta: { pendingDepartmentRole: role }
       });
       user = createdUser;
       const portal = `https://${department.slug}.examguard.com.ng/department-staff-setup?token=${encodeURIComponent(setupToken)}&slug=${encodeURIComponent(department.slug)}`;
@@ -335,7 +321,7 @@ router.post("/:slug/staff/invite", requireAuth, async (req, res) => {
       if ((department.staff || []).some(s => String(s.user) === String(user._id))) return res.status(409).json({ success: false, message: "This user already has department access" });
       const token = crypto.randomBytes(32).toString("hex");
       department.pendingStaffInvitations = (department.pendingStaffInvitations || []).filter(x => String(x.user) !== String(user._id));
-      department.pendingStaffInvitations.push({ user: user._id, role, tokenHash: crypto.createHash("sha256").update(token).digest("hex"), expiresAt: new Date(Date.now()+48*60*60*1000), globalAdminBypass: invitedByGlobalAdmin });
+      department.pendingStaffInvitations.push({ user: user._id, role, tokenHash: crypto.createHash("sha256").update(token).digest("hex"), expiresAt: new Date(Date.now()+48*60*60*1000) });
       await department.save();
       const portal = `https://${department.slug}.examguard.com.ng/department-staff-setup?token=${encodeURIComponent(token)}&slug=${encodeURIComponent(department.slug)}&existing=1`;
       await sendEmail({ to: user.email, subject: `Accept your ${department.name} staff invitation`,
@@ -354,12 +340,12 @@ router.post("/:slug/staff/accept", async (req, res) => {
   try {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
+    if (!departmentIsActivated(department)) return activationRequiredResponse(res, department);
     const token = clean(req.body.token);
     if (!token) return res.status(400).json({ success: false, message: "Invitation token is required" });
     const hash = crypto.createHash("sha256").update(token).digest("hex");
     const pending = (department.pendingStaffInvitations || []).find(x => x.tokenHash === hash && x.expiresAt > new Date());
     if (pending) {
-      if (!departmentIsActivated(department) && !pending.globalAdminBypass) return activationRequiredResponse(res, department);
       const user = await User.findById(pending.user);
       if (!user) return res.status(404).json({ success: false, message: "Invited account no longer exists" });
       department.staff = (department.staff || []).filter(x => String(x.user) !== String(user._id));
@@ -372,12 +358,10 @@ router.post("/:slug/staff/accept", async (req, res) => {
     }
     const user = await User.findOne({ resetPasswordToken: hash, resetPasswordExpires: { $gt: new Date() } });
     if (!user || String(user.department) !== String(department._id)) return res.status(400).json({ success: false, message: "This invitation is invalid, expired or already used" });
-    if (!departmentIsActivated(department) && !user.meta?.pendingDepartmentActivationBypass) return activationRequiredResponse(res, department);
     const password = String(req.body.password || "");
     if (password.length < 10) return res.status(400).json({ success: false, message: "Choose a password with at least 10 characters" });
     user.password = await bcrypt.hash(password, 12); user.resetPasswordToken = undefined; user.resetPasswordExpires = undefined;
     user.active = true; user.approved = true; user.status = "active"; user.emailVerified = true; user.userType = "staff";
-    if (user.meta?.pendingDepartmentActivationBypass) { user.meta.pendingDepartmentActivationBypass = false; user.markModified("meta"); }
     await user.save();
     department.staff.push({ user: user._id, role: user.meta?.pendingDepartmentRole || "editor" });
     await department.save();
@@ -435,45 +419,6 @@ async function getDepartmentWallet(departmentId) {
   return DepartmentWallet.findOneAndUpdate({ department: departmentId }, { $setOnInsert: { department: departmentId } }, { new: true, upsert: true, setDefaultsOnInsert: true });
 }
 
-// Build account-holder names from the department and its institution code.
-// Examples: "Zoology OAU" and "Social Sciences OAU".
-function departmentAccountNameCandidates(department, institution) {
-  const rawName = clean(department?.name || "Department")
-    .replace(/^(the\\s+)?(department|dept\\.?)(\\s+of)?\\s+/i, "")
-    .replace(/^(faculty|school|college)\\s+of\\s+/i, "");
-  const words = rawName.split(/[^a-z0-9]+/i).filter(Boolean)
-    .filter(word => !["of", "and", "the"].includes(word.toLowerCase()));
-  const schoolName = clean(institution?.name || "");
-  const schoolCode = (clean(institution?.abbreviation) ||
-    schoolName.split(/[^a-z0-9]+/i).filter(Boolean).map(word => word[0]).join("") ||
-    "SCHOOL").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12);
-  const parts = words.length ? words : ["Department"];
-  const candidates = [];
-  const add = (first, last) => {
-    first = clean(first).slice(0, 45);
-    last = clean(last).slice(0, 45);
-    if (!first || !last || first.toLowerCase() === last.toLowerCase()) return;
-    const key = `${first.toLowerCase()}|${last.toLowerCase()}`;
-    if (!candidates.some(item => item.key === key)) candidates.push({ firstName:first, lastName:last, key });
-  };
-  if (parts.length === 1) add(parts[0], schoolCode);
-  else {
-    add(parts[0], `${parts.slice(1).join(" ")} ${schoolCode}`);
-    add(parts[parts.length - 1], `${parts.slice(0, -1).join(" ")} ${schoolCode}`);
-    add(parts[0], `${parts[1]} ${schoolCode}`);
-    add(parts[1], `${parts[0]} ${schoolCode}`);
-    add(parts.slice(0, 2).join(""), schoolCode);
-    add(parts.slice(0, 2).join(" "), `${schoolCode} ${parts.slice(2).join(" ")}`.trim());
-  }
-  if (!candidates.length) add("Department", schoolCode);
-  return candidates.map(({ firstName, lastName }) => ({ firstName, lastName }));
-}
-
-function isPaystackNameConflict(error) {
-  const message = clean(error?.message).toLowerCase();
-  return /name.{0,30}(already exists|exists|taken|duplicate|in use)|already.{0,20}(exists|assigned)|duplicate|conflict/.test(message);
-}
-
 // One-time ₦10,000 department activation payment.
 router.get("/:slug/activation", requireAuth, async (req, res) => {
   try {
@@ -482,9 +427,8 @@ router.get("/:slug/activation", requireAuth, async (req, res) => {
     if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can view activation status" });
     const paid = departmentIsActivated(department);
     return res.json({ success: true, activation: {
-      required: !paid, paid, waived: Boolean(department.activationFeeWaived),
-      fee: DEPARTMENT_ACTIVATION_FEE_NAIRA, currency: "NGN",
-      status: department.activationFeeWaived ? "waived" : (department.activationFeePaymentStatus || (paid ? "paid" : "unpaid")),
+      required: !paid, paid, fee: DEPARTMENT_ACTIVATION_FEE_NAIRA, currency: "NGN",
+      status: department.activationFeePaymentStatus || (paid ? "paid" : "unpaid"),
       paidAt: department.activationFeePaidAt || null,
       reference: paid ? department.activationFeePaymentReference : ""
     }});
@@ -498,7 +442,7 @@ router.post("/:slug/activation/initialize", requireAuth, async (req, res) => {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
     if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can activate this department" });
-    if (departmentIsActivated(department)) return res.json({ success: true, alreadyPaid: true, activation: { paid: true, waived: Boolean(department.activationFeeWaived), status: department.activationFeeWaived ? "waived" : "paid", fee: DEPARTMENT_ACTIVATION_FEE_NAIRA } });
+    if (departmentIsActivated(department)) return res.json({ success: true, alreadyPaid: true, activation: { paid: true, fee: DEPARTMENT_ACTIVATION_FEE_NAIRA } });
 
     const user = await User.findById(idOf(req.user)).select("email fullname username");
     if (!user?.email) return res.status(400).json({ success: false, message: "Your department administrator account must have an email address to make this payment" });
@@ -652,95 +596,27 @@ router.post("/:slug/finance/dedicated-account", requireAuth, requireDepartmentAc
     if (req.body?.consent !== true) return res.status(400).json({ success:false, message:"Please confirm authorization to create a dedicated account for this department." });
     const wallet = await getDepartmentWallet(department._id);
     if (wallet.dedicatedAccount?.accountNumber && wallet.dedicatedAccount.active) return res.json({ success:true, alreadyAssigned:true, account:publicDepartmentDedicatedAccount(wallet.dedicatedAccount) });
-    // Always use the department's own contact details. Never silently borrow
-    // the signed-in administrator's personal email or phone for Paystack.
-    const suppliedEmail = clean(req.body?.contactEmail).toLowerCase();
-    const suppliedPhone = clean(req.body?.contactPhone);
-    const email = clean(suppliedEmail || department.contactEmail).toLowerCase();
-    const phoneRaw = clean(suppliedPhone || department.contactPhone);
+    const departmentAdminProfile = await User.findById(idOf(req.user)).select("email phone phoneNumber mobile").lean();
+    const email = clean(department.contactEmail || departmentAdminProfile?.email || req.user.email).toLowerCase();
+    const phoneRaw = clean(department.contactPhone || departmentAdminProfile?.phone || departmentAdminProfile?.phoneNumber || departmentAdminProfile?.mobile || req.user.phone || req.user.phoneNumber);
     const phoneDigits = phoneRaw.replace(/\D/g, ""); const phone = phoneDigits.length === 11 && phoneDigits.startsWith("0") ? `+234${phoneDigits.slice(1)}` : phoneDigits.length === 13 && phoneDigits.startsWith("234") ? `+${phoneDigits}` : phoneRaw.startsWith("+") && phoneDigits.length >= 10 ? `+${phoneDigits}` : "";
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !phone) {
-      return res.status(428).json({ success:false, code:"DEPARTMENT_CONTACT_REQUIRED", contactDetailsRequired:true,
-        department:{ name:department.name, contactEmail:department.contactEmail || "", contactPhone:department.contactPhone || "" },
-        message:"Add the department's official contact email and phone number to continue." });
-    }
-    // Persist details supplied through the finance prompt for future use.
-    if (suppliedEmail || suppliedPhone) {
-      department.contactEmail = email;
-      department.contactPhone = suppliedPhone || phoneRaw;
-      await department.save();
-    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ success:false, message:"Add a valid department contact email before creating its dedicated account." });
+    if (!phone) return res.status(400).json({ success:false, message:"Add a valid Nigerian department contact phone number before creating its dedicated account." });
     const now = new Date(); const locked = await DepartmentWallet.findOneAndUpdate({ _id:wallet._id, $or:[{dedicatedAccountCreationLockUntil:{$exists:false}},{dedicatedAccountCreationLockUntil:null},{dedicatedAccountCreationLockUntil:{$lt:now}}] },{$set:{dedicatedAccountCreationLockUntil:new Date(Date.now()+180000)}},{new:true});
     if (!locked) return res.status(409).json({ success:false, message:"A dedicated account request is already processing. Refresh shortly." }); lockAcquired = true;
     const split = String(department.name || "Department").trim().split(/\s+/); const firstName = split.pop() || "Department"; const lastName = split.join(" ") || firstName;
-    await department.populate("institution", "name abbreviation");
-    const nameCandidates = departmentAccountNameCandidates(department, department.institution);
-    const metadata = {
-      examcompassDepartmentId:String(department._id),
-      examcompassDepartmentWalletId:String(wallet._id),
-      examcompassDepartmentName:clean(department.name),
-      examcompassSchoolName:clean(department.institution?.name),
-      examcompassSchoolCode:clean(department.institution?.abbreviation),
-      purpose:"department_wallet_funding"
-    };
-    let customer = null;
-    if (locked.paystackCustomerCode) {
-      try {
-        const storedCustomer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(locked.paystackCustomerCode)}`);
-        // Older deployments may have stored an administrator's personal
-        // customer code. Only reuse it when its email matches this department.
-        if (clean(storedCustomer?.email).toLowerCase() === email) customer = storedCustomer;
-      } catch (e) { if (e.status !== 404) throw e; }
-    }
-    if (!customer) {
-      try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(email)}`); }
-      catch (e) { if (e.status !== 404) throw e; }
-    }
-    if (customer?.customer_code) {
-      const mapped = customer.metadata?.examcompassDepartmentId;
-      if ((mapped && String(mapped) !== String(department._id)) || customer.metadata?.examcompassUserId || customer.metadata?.purpose === "student_wallet_funding") {
-        const e = new Error("This department contact email is already attached to another Paystack wallet. Enter a different official department email to continue.");
-        e.status = 409; e.code = "DEPARTMENT_CONTACT_EMAIL_IN_USE";
-        throw e;
-      }
-    }
-
-    let dva = customer?.dedicated_account;
-    if (!(dva?.account_number && dva?.active && dva?.assigned)) {
-      let nameConflict = null;
-      for (const candidate of nameCandidates) {
-        const customerPayload = { email, first_name:candidate.firstName, last_name:candidate.lastName, phone, metadata };
-        if (customer?.customer_code) {
-          customer = { ...customer, ...await paystackDepartmentRequest(`/customer/${encodeURIComponent(customer.customer_code)}`, { method:"PUT", body:JSON.stringify(customerPayload) }) };
-        } else {
-          customer = await paystackDepartmentRequest("/customer", { method:"POST", body:JSON.stringify(customerPayload) });
-        }
-        if (!customer?.customer_code) throw new Error("Paystack did not return a valid department customer code.");
-
-        const dvaPayload = { customer:customer.customer_code, first_name:candidate.firstName, last_name:candidate.lastName, phone };
-        if (String(process.env.PAYSTACK_SECRET_KEY||"").startsWith("sk_test_")) dvaPayload.preferred_bank = "test-bank";
-        try {
-          dva = await paystackDepartmentRequest("/dedicated_account", { method:"POST", body:JSON.stringify(dvaPayload) });
-          if (dva?.account_number) break;
-        } catch (error) {
-          if (!isPaystackNameConflict(error)) throw error;
-          nameConflict = error;
-        }
-      }
-      if (!dva?.account_number) {
-        if (nameConflict) {
-          const error = new Error(`Paystack rejected the available account names for ${department.name}. Please review the department name or contact Paystack support.`);
-          error.status = 409;
-          throw error;
-        }
-        throw new Error("Paystack did not return a dedicated account for this department.");
-      }
-    }
+    const metadata = { examcompassDepartmentId:String(department._id), examcompassDepartmentWalletId:String(wallet._id), purpose:"department_wallet_funding" };
+    let customer = null; if (locked.paystackCustomerCode) { try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(locked.paystackCustomerCode)}`); } catch (e) { if (e.status !== 404) throw e; } }
+    if (!customer) { try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(email)}`); } catch (e) { if (e.status !== 404) throw e; } }
+    if (customer?.customer_code) { const mapped = customer.metadata?.examcompassDepartmentId; if ((mapped && String(mapped) !== String(department._id)) || customer.metadata?.examcompassUserId || customer.metadata?.purpose === "student_wallet_funding") { const e = new Error("This Paystack customer is already linked to another ExamCompass wallet. Use a unique department contact email."); e.status=409; throw e; } customer = { ...customer, ...await paystackDepartmentRequest(`/customer/${encodeURIComponent(customer.customer_code)}`,{method:"PUT",body:JSON.stringify({first_name:firstName,last_name:lastName,phone,metadata})}) }; }
+    else customer = await paystackDepartmentRequest("/customer",{method:"POST",body:JSON.stringify({email,first_name:firstName,last_name:lastName,phone,metadata})});
+    if (!customer?.customer_code) throw new Error("Paystack did not return a valid department customer code.");
+    let dva = customer.dedicated_account; if (!(dva?.account_number && dva?.active && dva?.assigned)) { const body={customer:customer.customer_code,first_name:firstName,last_name:lastName,phone}; if (String(process.env.PAYSTACK_SECRET_KEY||"").startsWith("sk_test_")) body.preferred_bank="test-bank"; dva=await paystackDepartmentRequest("/dedicated_account",{method:"POST",body:JSON.stringify(body)}); }
     if (!dva?.account_number || !dva?.account_name || !(dva.active===true || Number(dva.active)===1)) throw new Error("Paystack did not return an active dedicated account for this department.");
     const account={id:Number(dva.id)||undefined,accountName:String(dva.account_name),accountNumber:String(dva.account_number),bankName:String(dva.bank?.name||""),bankSlug:String(dva.bank?.slug||dva.bank?.name||"").toLowerCase().replace(/\s+/g,"-"),currency:String(dva.currency||"NGN").toUpperCase(),active:true,assigned:Boolean(dva.assigned),createdAt:dva.created_at?new Date(dva.created_at):new Date(),consentAt:new Date(),consentedBy:idOf(req.user)};
     await DepartmentWallet.updateOne({_id:wallet._id},{$set:{paystackCustomerCode:String(customer.customer_code),dedicatedAccount:account},$unset:{dedicatedAccountCreationLockUntil:""}}); lockAcquired=false;
     return res.status(201).json({success:true,account:publicDepartmentDedicatedAccount(account),message:"The department dedicated bank account is ready."});
-  } catch(error) { if(lockAcquired) await DepartmentWallet.updateOne({department:(await getDepartment(req.params.slug))?._id},{$unset:{dedicatedAccountCreationLockUntil:""}}).catch(()=>{}); return res.status(error.status||502).json({success:false,code:error.code||undefined,message:error.message||"Unable to create department dedicated account"}); }
+  } catch(error) { if(lockAcquired) await DepartmentWallet.updateOne({department:(await getDepartment(req.params.slug))?._id},{$unset:{dedicatedAccountCreationLockUntil:""}}).catch(()=>{}); return res.status(error.status||502).json({success:false,message:error.message||"Unable to create department dedicated account"}); }
 });
 async function resolveDepartmentPayoutAccount(req, department) {
   const accountNumber=clean(req.body.accountNumber).replace(/\D/g,""); const bankCode=clean(req.body.bankCode);
