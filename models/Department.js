@@ -72,7 +72,8 @@ const DepartmentSchema = new mongoose.Schema({
     user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     role: { type: String, enum: ["department_admin", "lecturer", "editor"], required: true },
     tokenHash: { type: String, required: true },
-    expiresAt: { type: Date, required: true }
+    expiresAt: { type: Date, required: true },
+    globalAdminBypass: { type: Boolean, default: false }
   }],
   pendingAdminInvitation: {
     user: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
