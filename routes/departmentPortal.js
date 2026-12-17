@@ -23,7 +23,10 @@ const router = express.Router();
 // Treat a missing flag as published, while continuing to hide departments
 // that an administrator has explicitly set to published: false.
 const publicDepartmentFilter = {
-  $or: [{ published: true }, { published: { $exists: false } }]
+  $and: [
+    { $or: [{ published: true }, { published: { $exists: false } }] },
+    { $or: [{ accountStatus: "active" }, { accountStatus: { $exists: false } }] }
+  ]
 };
 const idOf = user => String(user?._id || user?.id || "");
 const globalAdmin = user => ["admin", "superadmin", "global_admin", "super_admin"].includes(String(user?.role || "").toLowerCase().replace(/[ -]+/g, "_"));
@@ -37,6 +40,7 @@ async function getDepartment(ref) {
 async function membership(req, department, allowed = []) {
   if (!req.user || !department) return false;
   if (globalAdmin(req.user)) return true;
+  if (department.accountStatus === "suspended") return false;
   const entry = department.staff.find(item => idOf(item.user) === idOf(req.user));
   return Boolean(entry && (!allowed.length || allowed.includes(entry.role)));
 }
@@ -44,7 +48,9 @@ function requireAuth(req, res, next) { return authMiddleware(req, res, next); }
 
 const DEPARTMENT_ACTIVATION_FEE_NAIRA = 10000;
 const DEPARTMENT_ACTIVATION_FEE_KOBO = DEPARTMENT_ACTIVATION_FEE_NAIRA * 100;
-const departmentIsActivated = department => Boolean(department?.activationFeePaid || department?.activationFeePaidAt);
+const departmentIsActivated = department => Boolean(
+  department?.activationFeePaid || department?.activationFeePaidAt || department?.activationFeeWaived
+);
 
 function activationRequiredResponse(res, department) {
   return res.status(402).json({
@@ -63,6 +69,9 @@ async function requireDepartmentActivation(req, res, next) {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
     if (globalAdmin(req.user)) return next();
+    if (department.accountStatus === "suspended") {
+      return res.status(403).json({ success: false, code: "DEPARTMENT_ACCOUNT_SUSPENDED", message: "This department account is currently deactivated. Contact platform support." });
+    }
     if (!(await membership(req, department, ["department_admin"]))) return next();
     if (!departmentIsActivated(department)) return activationRequiredResponse(res, department);
     req.department = department;
@@ -288,6 +297,9 @@ router.post("/:slug/staff/invite", requireAuth, async (req, res) => {
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
     if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators and global administrators can invite staff" });
     const invitedByGlobalAdmin = globalAdmin(req.user);
+    if (department.accountStatus === "suspended" && !invitedByGlobalAdmin) {
+      return res.status(403).json({ success: false, code: "DEPARTMENT_ACCOUNT_SUSPENDED", message: "This department account is currently deactivated. Contact platform support." });
+    }
     // Global administrators can manage staff without requiring the department's paid activation.
     if (!departmentIsActivated(department) && !invitedByGlobalAdmin) return activationRequiredResponse(res, department);
     const role = clean(req.body.role);
@@ -470,8 +482,9 @@ router.get("/:slug/activation", requireAuth, async (req, res) => {
     if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can view activation status" });
     const paid = departmentIsActivated(department);
     return res.json({ success: true, activation: {
-      required: !paid, paid, fee: DEPARTMENT_ACTIVATION_FEE_NAIRA, currency: "NGN",
-      status: department.activationFeePaymentStatus || (paid ? "paid" : "unpaid"),
+      required: !paid, paid, waived: Boolean(department.activationFeeWaived),
+      fee: DEPARTMENT_ACTIVATION_FEE_NAIRA, currency: "NGN",
+      status: department.activationFeeWaived ? "waived" : (department.activationFeePaymentStatus || (paid ? "paid" : "unpaid")),
       paidAt: department.activationFeePaidAt || null,
       reference: paid ? department.activationFeePaymentReference : ""
     }});
@@ -485,7 +498,7 @@ router.post("/:slug/activation/initialize", requireAuth, async (req, res) => {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
     if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can activate this department" });
-    if (departmentIsActivated(department)) return res.json({ success: true, alreadyPaid: true, activation: { paid: true, fee: DEPARTMENT_ACTIVATION_FEE_NAIRA } });
+    if (departmentIsActivated(department)) return res.json({ success: true, alreadyPaid: true, activation: { paid: true, waived: Boolean(department.activationFeeWaived), status: department.activationFeeWaived ? "waived" : "paid", fee: DEPARTMENT_ACTIVATION_FEE_NAIRA } });
 
     const user = await User.findById(idOf(req.user)).select("email fullname username");
     if (!user?.email) return res.status(400).json({ success: false, message: "Your department administrator account must have an email address to make this payment" });

@@ -11,6 +11,8 @@ import express from 'express';
 import mongoose from 'mongoose';
 import crypto from 'crypto';
 import User from '../models/User.js';
+import Department from '../models/Department.js';
+import { DepartmentWallet, DepartmentWalletTransaction, DepartmentWalletWithdrawal } from '../models/DepartmentWallet.js';
 import authMiddleware from '../middleware/auth.js';
 
 const router = express.Router();
@@ -61,11 +63,40 @@ const WalletWithdrawal = mongoose.models.WalletWithdrawal || mongoose.model('Wal
 const WalletAdminAudit = mongoose.models.WalletAdminAudit || mongoose.model('WalletAdminAudit', auditSchema);
 
 function requireAdmin(req, res, next) {
-  const role = String(req.user?.role || '').toLowerCase();
-  if (!['admin', 'superadmin'].includes(role)) return res.status(403).json({ success: false, message: 'Admin access required.' });
+  const role = String(req.user?.role || '').toLowerCase().replace(/[ -]+/g, '_');
+  if (!['admin', 'superadmin', 'global_admin', 'super_admin'].includes(role)) return res.status(403).json({ success: false, message: 'Admin access required.' });
+  next();
+}
+function requireGlobalAdmin(req, res, next) {
+  const role = String(req.user?.role || '').toLowerCase().replace(/[ -]+/g, '_');
+  if (!['global_admin', 'super_admin', 'superadmin'].includes(role)) return res.status(403).json({ success: false, message: 'Global super-admin access required.' });
   next();
 }
 router.use(authMiddleware, requireAdmin);
+
+// Department administration audit is deliberately separate from personal-wallet audit.
+const departmentAuditSchema = new mongoose.Schema({
+  actor: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  department: { type: mongoose.Schema.Types.ObjectId, ref: 'Department', required: true, index: true },
+  action: { type: String, required: true, index: true },
+  reason: { type: String, required: true },
+  before: mongoose.Schema.Types.Mixed,
+  after: mongoose.Schema.Types.Mixed,
+  reference: { type: String, index: true },
+  ip: String,
+  userAgent: String
+}, { timestamps: true, strict: true });
+const DepartmentAdminAudit = mongoose.models.DepartmentAdminAudit || mongoose.model('DepartmentAdminAudit', departmentAuditSchema);
+const departmentReference = prefix => `${prefix}-${Date.now()}-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+async function logDepartmentAction(req, departmentId, action, reason, before, after, reference, session) {
+  const doc = new DepartmentAdminAudit({
+    actor: actorId(req), department: departmentId, action, reason,
+    before, after, reference, ip: req.ip,
+    userAgent: String(req.get('user-agent') || '').slice(0, 300)
+  });
+  await doc.save(session ? { session } : undefined);
+  return doc;
+}
 
 function pageParams(query) {
   return { page: Math.max(1, parseInt(query.page, 10) || 1), limit: Math.min(100, Math.max(1, parseInt(query.limit, 10) || 25)) };
@@ -387,6 +418,253 @@ router.post('/transactions/:id/paystack/verify', async (req, res) => {
   } catch (error) {
     console.error('[AdminFinance] Paystack verification:', error);
     return res.status(error.status || 500).json({ success: false, verified: false, message: error.message || 'Unable to verify wallet funding.' });
+  }
+});
+
+
+// Department finance directory and global-admin controls.
+router.get('/departments', requireGlobalAdmin, async (req, res) => {
+  try {
+    const { page, limit } = pageParams(req.query);
+    const q = String(req.query.q || '').trim();
+    const filter = q ? { $or: [
+      { name: { $regex: escapeRegex(q), $options: 'i' } },
+      { slug: { $regex: escapeRegex(q), $options: 'i' } }
+    ] } : {};
+    const [departments, total] = await Promise.all([
+      Department.find(filter).populate('institution', 'name abbreviation').populate('faculty', 'name')
+        .sort({ name: 1 }).skip((page - 1) * limit).limit(limit).lean(),
+      Department.countDocuments(filter)
+    ]);
+    const ids = departments.map(d => d._id);
+    const wallets = await DepartmentWallet.find({ department: { $in: ids } }).lean();
+    const walletMap = new Map(wallets.map(w => [String(w.department), w]));
+    res.json({
+      success: true,
+      departments: departments.map(d => {
+        const w = walletMap.get(String(d._id)) || {};
+        return {
+          _id: d._id, name: d.name, slug: d.slug,
+          institution: d.institution, faculty: d.faculty,
+          published: d.published !== false,
+          accountStatus: d.accountStatus || 'active',
+          activationFeePaid: Boolean(d.activationFeePaid || d.activationFeePaidAt),
+          activationFeeWaived: Boolean(d.activationFeeWaived),
+          activationFeePaymentStatus: d.activationFeeWaived ? 'waived' : (d.activationFeePaymentStatus || 'unpaid'),
+          activationFeeAmountNaira: Number(d.activationFeeAmountNaira || 10000),
+          activationFeePaidAt: d.activationFeePaidAt,
+          balancePoints: Number(w.balancePoints || 0),
+          withdrawableBalanceNaira: Number(w.withdrawableBalanceNaira || 0),
+          totalFundedNaira: Number(w.totalFundedNaira || 0),
+          totalEarningsNaira: Number(w.totalEarningsNaira || 0),
+          totalWithdrawnNaira: Number(w.totalWithdrawnNaira || 0)
+        };
+      }),
+      pagination: { page, limit, total, pages: Math.ceil(total / limit) }
+    });
+  } catch (error) {
+    console.error('[AdminFinance] departments:', error);
+    res.status(500).json({ success: false, message: 'Unable to load department finance directory.' });
+  }
+});
+
+router.get('/departments/:id', requireGlobalAdmin, async (req, res) => {
+  if (!validId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid department ID.' });
+  try {
+    const department = await Department.findById(req.params.id)
+      .populate('institution', 'name abbreviation').populate('faculty', 'name').lean();
+    if (!department) return res.status(404).json({ success: false, message: 'Department not found.' });
+    const [wallet, recentTransactions, recentWithdrawals, audit] = await Promise.all([
+      DepartmentWallet.findOne({ department: department._id }).lean(),
+      DepartmentWalletTransaction.find({ department: department._id }).sort({ createdAt: -1 }).limit(12).lean(),
+      DepartmentWalletWithdrawal.find({ department: department._id }).sort({ createdAt: -1 }).limit(8).lean(),
+      DepartmentAdminAudit.find({ department: department._id }).populate('actor', 'fullname username email').sort({ createdAt: -1 }).limit(12).lean()
+    ]);
+    res.json({ success: true, department: {
+      ...department,
+      accountStatus: department.accountStatus || 'active',
+      activationFeeWaived: Boolean(department.activationFeeWaived),
+      wallet: wallet || { balancePoints: 0, withdrawableBalanceNaira: 0, totalFundedNaira: 0, totalEarningsNaira: 0, totalWithdrawnNaira: 0 },
+      recentTransactions, recentWithdrawals, audit
+    } });
+  } catch (error) {
+    console.error('[AdminFinance] department detail:', error);
+    res.status(500).json({ success: false, message: 'Unable to load department finance profile.' });
+  }
+});
+
+router.get('/departments/:id/activities', requireGlobalAdmin, async (req, res) => {
+  if (!validId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid department ID.' });
+  try {
+    const department = await Department.findById(req.params.id).select('_id');
+    if (!department) return res.status(404).json({ success: false, message: 'Department not found.' });
+    const { page, limit } = pageParams(req.query);
+    const [transactions, withdrawals, totalTx, totalWd] = await Promise.all([
+      DepartmentWalletTransaction.find({ department: department._id }).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      DepartmentWalletWithdrawal.find({ department: department._id }).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      DepartmentWalletTransaction.countDocuments({ department: department._id }),
+      DepartmentWalletWithdrawal.countDocuments({ department: department._id })
+    ]);
+    res.json({ success: true, transactions, withdrawals, pagination: { page, limit, total: totalTx + totalWd, pages: Math.ceil((totalTx + totalWd) / limit) } });
+  } catch (error) {
+    console.error('[AdminFinance] department activities:', error);
+    res.status(500).json({ success: false, message: 'Unable to load department activities.' });
+  }
+});
+
+router.patch('/departments/:id/account-status', requireGlobalAdmin, async (req, res) => {
+  if (!validId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid department ID.' });
+  const status = String(req.body.status || '').toLowerCase();
+  const reason = String(req.body.reason || '').trim();
+  if (!['active', 'suspended'].includes(status)) return res.status(400).json({ success: false, message: 'Choose active or suspended.' });
+  if (reason.length < 5) return res.status(400).json({ success: false, message: 'A reason of at least 5 characters is required.' });
+  const session = await mongoose.startSession();
+  try {
+    let after;
+    await session.withTransaction(async () => {
+      const department = await Department.findById(req.params.id).session(session);
+      if (!department) { const e = new Error('Department not found.'); e.status = 404; throw e; }
+      const before = { accountStatus: department.accountStatus || 'active', accountStatusReason: department.accountStatusReason || '' };
+      department.accountStatus = status;
+      department.accountStatusReason = reason;
+      department.accountStatusChangedAt = new Date();
+      department.accountStatusChangedBy = actorId(req);
+      await department.save({ session });
+      after = { accountStatus: department.accountStatus, accountStatusReason: department.accountStatusReason };
+      await logDepartmentAction(req, department._id, status === 'active' ? 'department_activated' : 'department_deactivated', reason, before, after, undefined, session);
+    });
+    res.json({ success: true, message: `Department account ${status === 'active' ? 'activated' : 'deactivated'}.`, accountStatus: status });
+  } catch (error) {
+    console.error('[AdminFinance] department status:', error);
+    res.status(error.status || 500).json({ success: false, message: error.message || 'Unable to update department account status.' });
+  } finally { await session.endSession(); }
+});
+
+router.post('/departments/:id/activation-fee', requireGlobalAdmin, async (req, res) => {
+  if (!validId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid department ID.' });
+  const action = String(req.body.action || '').toLowerCase();
+  const reason = String(req.body.reason || '').trim();
+  if (!['mark_paid', 'waive', 'reinstate'].includes(action)) return res.status(400).json({ success: false, message: 'Invalid activation-fee action.' });
+  if (reason.length < 5) return res.status(400).json({ success: false, message: 'A reason of at least 5 characters is required.' });
+  const session = await mongoose.startSession();
+  try {
+    let after;
+    await session.withTransaction(async () => {
+      const department = await Department.findById(req.params.id).session(session);
+      if (!department) { const e = new Error('Department not found.'); e.status = 404; throw e; }
+      const before = {
+        activationFeePaid: Boolean(department.activationFeePaid || department.activationFeePaidAt),
+        activationFeePaymentStatus: department.activationFeePaymentStatus || 'unpaid',
+        activationFeeWaived: Boolean(department.activationFeeWaived),
+        activationFeeAmountNaira: Number(department.activationFeeAmountNaira || 10000),
+        activationFeePaymentReference: department.activationFeePaymentReference || '',
+        activationFeePaidAt: department.activationFeePaidAt || null,
+        activationFeeWaiverReason: department.activationFeeWaiverReason || ''
+      };
+      if (action === 'mark_paid') {
+        department.activationFeePaid = true;
+        department.activationFeePaymentStatus = 'paid';
+        department.activationFeePaidAt = new Date();
+        department.activationFeePaidBy = actorId(req);
+        department.activationFeeAuthorizationUrl = '';
+        department.activationFeeWaived = false;
+        department.activationFeeWaiverReason = '';
+        department.activationFeeWaivedAt = null;
+        department.activationFeeWaivedBy = null;
+        department.activationFeePaymentReference = `ADMIN-MANUAL-${departmentReference('FEE')}`;
+      } else if (action === 'waive') {
+        department.activationFeeWaived = true;
+        department.activationFeeWaiverReason = reason;
+        department.activationFeeWaivedAt = new Date();
+        department.activationFeeWaivedBy = actorId(req);
+      } else {
+        department.activationFeeWaived = false;
+        department.activationFeeWaiverReason = '';
+        department.activationFeeWaivedAt = null;
+        department.activationFeeWaivedBy = null;
+        department.activationFeePaid = false;
+        department.activationFeePaymentStatus = 'unpaid';
+        department.activationFeePaidAt = null;
+        department.activationFeePaidBy = null;
+        department.activationFeePaymentReference = '';
+        department.activationFeeAuthorizationUrl = '';
+      }
+      await department.save({ session });
+      after = {
+        activationFeePaid: Boolean(department.activationFeePaid || department.activationFeePaidAt),
+        activationFeePaymentStatus: department.activationFeeWaived ? 'waived' : department.activationFeePaymentStatus,
+        activationFeeWaived: Boolean(department.activationFeeWaived),
+        activationFeeAmountNaira: Number(department.activationFeeAmountNaira || 10000),
+        activationFeePaymentReference: department.activationFeePaymentReference || '',
+        activationFeePaidAt: department.activationFeePaidAt || null,
+        activationFeeWaiverReason: department.activationFeeWaiverReason || ''
+      };
+      await logDepartmentAction(req, department._id, `activation_fee_${action}`, reason, before, after, department.activationFeePaymentReference, session);
+    });
+    res.json({ success: true, message: action === 'mark_paid' ? 'Fee recorded as manually verified and paid.' : action === 'waive' ? 'Department activation fee waived.' : 'Activation fee reinstated.', activationFee: after });
+  } catch (error) {
+    console.error('[AdminFinance] department activation fee:', error);
+    res.status(error.status || 500).json({ success: false, message: error.message || 'Unable to update department activation fee.' });
+  } finally { await session.endSession(); }
+});
+
+router.post('/departments/:id/points-adjustment', requireGlobalAdmin, async (req, res) => {
+  if (!validId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid department ID.' });
+  const direction = String(req.body.direction || '').toLowerCase();
+  const points = Number(req.body.points);
+  const reason = String(req.body.reason || '').trim();
+  if (!['credit', 'debit'].includes(direction) || !Number.isSafeInteger(points) || points <= 0) return res.status(400).json({ success: false, message: 'Enter a valid whole-number points amount and direction.' });
+  if (reason.length < 5) return res.status(400).json({ success: false, message: 'A reason of at least 5 characters is required.' });
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      const department = await Department.findById(req.params.id).session(session);
+      if (!department) { const e = new Error('Department not found.'); e.status = 404; throw e; }
+      let wallet = await DepartmentWallet.findOne({ department: department._id }).session(session);
+      if (!wallet) {
+        [wallet] = await DepartmentWallet.create([{ department: department._id }], { session });
+      }
+      const before = Number(wallet.balancePoints || 0);
+      if (direction === 'debit' && before < points) { const e = new Error('Insufficient department credit points.'); e.status = 409; throw e; }
+      const after = direction === 'credit' ? before + points : before - points;
+      wallet.balancePoints = after;
+      await wallet.save({ session });
+      const reference = departmentReference('DPT-PTS');
+      const tx = new DepartmentWalletTransaction({
+        department: department._id, wallet: wallet._id, type: 'adjustment',
+        direction, amountNaira: 0, points, reference, status: 'successful',
+        initiatedBy: actorId(req), description: `Global admin ${direction} of ${points} department credit points`,
+        metadata: { source: 'global_admin_finance', reason, before, after }
+      });
+      await tx.save({ session });
+      await logDepartmentAction(req, department._id, `department_points_${direction}`, reason, { balancePoints: before }, { balancePoints: after }, reference, session);
+      result = { balancePoints: after, reference };
+    });
+    res.json({ success: true, message: `Department points ${direction}ed successfully.`, ...result });
+  } catch (error) {
+    console.error('[AdminFinance] department points adjustment:', error);
+    res.status(error.status || 500).json({ success: false, message: error.message || 'Unable to adjust department credit points.' });
+  } finally {
+    await session.endSession();
+  }
+});
+
+router.get('/department-audit-logs', requireGlobalAdmin, async (req, res) => {
+  try {
+    const { page, limit } = pageParams(req.query);
+    const filter = {};
+    if (req.query.departmentId && validId(req.query.departmentId)) filter.department = req.query.departmentId;
+    if (req.query.action) filter.action = req.query.action;
+    const [logs, total] = await Promise.all([
+      DepartmentAdminAudit.find(filter).populate('actor', 'fullname username email').populate('department', 'name slug')
+        .sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      DepartmentAdminAudit.countDocuments(filter)
+    ]);
+    res.json({ success: true, logs, pagination: { page, limit, total, pages: Math.ceil(total / limit) } });
+  } catch (error) {
+    console.error('[AdminFinance] department audit:', error);
+    res.status(500).json({ success: false, message: 'Unable to load department audit logs.' });
   }
 });
 
