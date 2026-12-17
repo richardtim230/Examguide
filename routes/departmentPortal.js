@@ -419,6 +419,45 @@ async function getDepartmentWallet(departmentId) {
   return DepartmentWallet.findOneAndUpdate({ department: departmentId }, { $setOnInsert: { department: departmentId } }, { new: true, upsert: true, setDefaultsOnInsert: true });
 }
 
+// Build account-holder names from the department and its institution code.
+// Examples: "Zoology OAU" and "Social Sciences OAU".
+function departmentAccountNameCandidates(department, institution) {
+  const rawName = clean(department?.name || "Department")
+    .replace(/^(the\\s+)?(department|dept\\.?)(\\s+of)?\\s+/i, "")
+    .replace(/^(faculty|school|college)\\s+of\\s+/i, "");
+  const words = rawName.split(/[^a-z0-9]+/i).filter(Boolean)
+    .filter(word => !["of", "and", "the"].includes(word.toLowerCase()));
+  const schoolName = clean(institution?.name || "");
+  const schoolCode = (clean(institution?.abbreviation) ||
+    schoolName.split(/[^a-z0-9]+/i).filter(Boolean).map(word => word[0]).join("") ||
+    "SCHOOL").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12);
+  const parts = words.length ? words : ["Department"];
+  const candidates = [];
+  const add = (first, last) => {
+    first = clean(first).slice(0, 45);
+    last = clean(last).slice(0, 45);
+    if (!first || !last || first.toLowerCase() === last.toLowerCase()) return;
+    const key = `${first.toLowerCase()}|${last.toLowerCase()}`;
+    if (!candidates.some(item => item.key === key)) candidates.push({ firstName:first, lastName:last, key });
+  };
+  if (parts.length === 1) add(parts[0], schoolCode);
+  else {
+    add(parts[0], `${parts.slice(1).join(" ")} ${schoolCode}`);
+    add(parts[parts.length - 1], `${parts.slice(0, -1).join(" ")} ${schoolCode}`);
+    add(parts[0], `${parts[1]} ${schoolCode}`);
+    add(parts[1], `${parts[0]} ${schoolCode}`);
+    add(parts.slice(0, 2).join(""), schoolCode);
+    add(parts.slice(0, 2).join(" "), `${schoolCode} ${parts.slice(2).join(" ")}`.trim());
+  }
+  if (!candidates.length) add("Department", schoolCode);
+  return candidates.map(({ firstName, lastName }) => ({ firstName, lastName }));
+}
+
+function isPaystackNameConflict(error) {
+  const message = clean(error?.message).toLowerCase();
+  return /name.{0,30}(already exists|exists|taken|duplicate|in use)|already.{0,20}(exists|assigned)|duplicate|conflict/.test(message);
+}
+
 // One-time ₦10,000 department activation payment.
 router.get("/:slug/activation", requireAuth, async (req, res) => {
   try {
@@ -605,13 +644,65 @@ router.post("/:slug/finance/dedicated-account", requireAuth, requireDepartmentAc
     const now = new Date(); const locked = await DepartmentWallet.findOneAndUpdate({ _id:wallet._id, $or:[{dedicatedAccountCreationLockUntil:{$exists:false}},{dedicatedAccountCreationLockUntil:null},{dedicatedAccountCreationLockUntil:{$lt:now}}] },{$set:{dedicatedAccountCreationLockUntil:new Date(Date.now()+180000)}},{new:true});
     if (!locked) return res.status(409).json({ success:false, message:"A dedicated account request is already processing. Refresh shortly." }); lockAcquired = true;
     const split = String(department.name || "Department").trim().split(/\s+/); const firstName = split.pop() || "Department"; const lastName = split.join(" ") || firstName;
-    const metadata = { examcompassDepartmentId:String(department._id), examcompassDepartmentWalletId:String(wallet._id), purpose:"department_wallet_funding" };
-    let customer = null; if (locked.paystackCustomerCode) { try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(locked.paystackCustomerCode)}`); } catch (e) { if (e.status !== 404) throw e; } }
-    if (!customer) { try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(email)}`); } catch (e) { if (e.status !== 404) throw e; } }
-    if (customer?.customer_code) { const mapped = customer.metadata?.examcompassDepartmentId; if ((mapped && String(mapped) !== String(department._id)) || customer.metadata?.examcompassUserId || customer.metadata?.purpose === "student_wallet_funding") { const e = new Error("This Paystack customer is already linked to another ExamCompass wallet. Use a unique department contact email."); e.status=409; throw e; } customer = { ...customer, ...await paystackDepartmentRequest(`/customer/${encodeURIComponent(customer.customer_code)}`,{method:"PUT",body:JSON.stringify({first_name:firstName,last_name:lastName,phone,metadata})}) }; }
-    else customer = await paystackDepartmentRequest("/customer",{method:"POST",body:JSON.stringify({email,first_name:firstName,last_name:lastName,phone,metadata})});
-    if (!customer?.customer_code) throw new Error("Paystack did not return a valid department customer code.");
-    let dva = customer.dedicated_account; if (!(dva?.account_number && dva?.active && dva?.assigned)) { const body={customer:customer.customer_code,first_name:firstName,last_name:lastName,phone}; if (String(process.env.PAYSTACK_SECRET_KEY||"").startsWith("sk_test_")) body.preferred_bank="test-bank"; dva=await paystackDepartmentRequest("/dedicated_account",{method:"POST",body:JSON.stringify(body)}); }
+    await department.populate("institution", "name abbreviation");
+    const nameCandidates = departmentAccountNameCandidates(department, department.institution);
+    const metadata = {
+      examcompassDepartmentId:String(department._id),
+      examcompassDepartmentWalletId:String(wallet._id),
+      examcompassDepartmentName:clean(department.name),
+      examcompassSchoolName:clean(department.institution?.name),
+      examcompassSchoolCode:clean(department.institution?.abbreviation),
+      purpose:"department_wallet_funding"
+    };
+    let customer = null;
+    if (locked.paystackCustomerCode) {
+      try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(locked.paystackCustomerCode)}`); }
+      catch (e) { if (e.status !== 404) throw e; }
+    }
+    if (!customer) {
+      try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(email)}`); }
+      catch (e) { if (e.status !== 404) throw e; }
+    }
+    if (customer?.customer_code) {
+      const mapped = customer.metadata?.examcompassDepartmentId;
+      if ((mapped && String(mapped) !== String(department._id)) || customer.metadata?.examcompassUserId || customer.metadata?.purpose === "student_wallet_funding") {
+        const e = new Error("This Paystack customer is already linked to another ExamCompass wallet. Use a unique department contact email.");
+        e.status = 409;
+        throw e;
+      }
+    }
+
+    let dva = customer?.dedicated_account;
+    if (!(dva?.account_number && dva?.active && dva?.assigned)) {
+      let nameConflict = null;
+      for (const candidate of nameCandidates) {
+        const customerPayload = { email, first_name:candidate.firstName, last_name:candidate.lastName, phone, metadata };
+        if (customer?.customer_code) {
+          customer = { ...customer, ...await paystackDepartmentRequest(`/customer/${encodeURIComponent(customer.customer_code)}`, { method:"PUT", body:JSON.stringify(customerPayload) }) };
+        } else {
+          customer = await paystackDepartmentRequest("/customer", { method:"POST", body:JSON.stringify(customerPayload) });
+        }
+        if (!customer?.customer_code) throw new Error("Paystack did not return a valid department customer code.");
+
+        const dvaPayload = { customer:customer.customer_code, first_name:candidate.firstName, last_name:candidate.lastName, phone };
+        if (String(process.env.PAYSTACK_SECRET_KEY||"").startsWith("sk_test_")) dvaPayload.preferred_bank = "test-bank";
+        try {
+          dva = await paystackDepartmentRequest("/dedicated_account", { method:"POST", body:JSON.stringify(dvaPayload) });
+          if (dva?.account_number) break;
+        } catch (error) {
+          if (!isPaystackNameConflict(error)) throw error;
+          nameConflict = error;
+        }
+      }
+      if (!dva?.account_number) {
+        if (nameConflict) {
+          const error = new Error(`Paystack rejected the available account names for ${department.name}. Please review the department name or contact Paystack support.`);
+          error.status = 409;
+          throw error;
+        }
+        throw new Error("Paystack did not return a dedicated account for this department.");
+      }
+    }
     if (!dva?.account_number || !dva?.account_name || !(dva.active===true || Number(dva.active)===1)) throw new Error("Paystack did not return an active dedicated account for this department.");
     const account={id:Number(dva.id)||undefined,accountName:String(dva.account_name),accountNumber:String(dva.account_number),bankName:String(dva.bank?.name||""),bankSlug:String(dva.bank?.slug||dva.bank?.name||"").toLowerCase().replace(/\s+/g,"-"),currency:String(dva.currency||"NGN").toUpperCase(),active:true,assigned:Boolean(dva.assigned),createdAt:dva.created_at?new Date(dva.created_at):new Date(),consentAt:new Date(),consentedBy:idOf(req.user)};
     await DepartmentWallet.updateOne({_id:wallet._id},{$set:{paystackCustomerCode:String(customer.customer_code),dedicatedAccount:account},$unset:{dedicatedAccountCreationLockUntil:""}}); lockAcquired=false;
