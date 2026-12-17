@@ -635,12 +635,24 @@ router.post("/:slug/finance/dedicated-account", requireAuth, requireDepartmentAc
     if (req.body?.consent !== true) return res.status(400).json({ success:false, message:"Please confirm authorization to create a dedicated account for this department." });
     const wallet = await getDepartmentWallet(department._id);
     if (wallet.dedicatedAccount?.accountNumber && wallet.dedicatedAccount.active) return res.json({ success:true, alreadyAssigned:true, account:publicDepartmentDedicatedAccount(wallet.dedicatedAccount) });
-    const departmentAdminProfile = await User.findById(idOf(req.user)).select("email phone phoneNumber mobile").lean();
-    const email = clean(department.contactEmail || departmentAdminProfile?.email || req.user.email).toLowerCase();
-    const phoneRaw = clean(department.contactPhone || departmentAdminProfile?.phone || departmentAdminProfile?.phoneNumber || departmentAdminProfile?.mobile || req.user.phone || req.user.phoneNumber);
+    // Always use the department's own contact details. Never silently borrow
+    // the signed-in administrator's personal email or phone for Paystack.
+    const suppliedEmail = clean(req.body?.contactEmail).toLowerCase();
+    const suppliedPhone = clean(req.body?.contactPhone);
+    const email = clean(suppliedEmail || department.contactEmail).toLowerCase();
+    const phoneRaw = clean(suppliedPhone || department.contactPhone);
     const phoneDigits = phoneRaw.replace(/\D/g, ""); const phone = phoneDigits.length === 11 && phoneDigits.startsWith("0") ? `+234${phoneDigits.slice(1)}` : phoneDigits.length === 13 && phoneDigits.startsWith("234") ? `+${phoneDigits}` : phoneRaw.startsWith("+") && phoneDigits.length >= 10 ? `+${phoneDigits}` : "";
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ success:false, message:"Add a valid department contact email before creating its dedicated account." });
-    if (!phone) return res.status(400).json({ success:false, message:"Add a valid Nigerian department contact phone number before creating its dedicated account." });
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !phone) {
+      return res.status(428).json({ success:false, code:"DEPARTMENT_CONTACT_REQUIRED", contactDetailsRequired:true,
+        department:{ name:department.name, contactEmail:department.contactEmail || "", contactPhone:department.contactPhone || "" },
+        message:"Add the department's official contact email and phone number to continue." });
+    }
+    // Persist details supplied through the finance prompt for future use.
+    if (suppliedEmail || suppliedPhone) {
+      department.contactEmail = email;
+      department.contactPhone = suppliedPhone || phoneRaw;
+      await department.save();
+    }
     const now = new Date(); const locked = await DepartmentWallet.findOneAndUpdate({ _id:wallet._id, $or:[{dedicatedAccountCreationLockUntil:{$exists:false}},{dedicatedAccountCreationLockUntil:null},{dedicatedAccountCreationLockUntil:{$lt:now}}] },{$set:{dedicatedAccountCreationLockUntil:new Date(Date.now()+180000)}},{new:true});
     if (!locked) return res.status(409).json({ success:false, message:"A dedicated account request is already processing. Refresh shortly." }); lockAcquired = true;
     const split = String(department.name || "Department").trim().split(/\s+/); const firstName = split.pop() || "Department"; const lastName = split.join(" ") || firstName;
@@ -656,8 +668,12 @@ router.post("/:slug/finance/dedicated-account", requireAuth, requireDepartmentAc
     };
     let customer = null;
     if (locked.paystackCustomerCode) {
-      try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(locked.paystackCustomerCode)}`); }
-      catch (e) { if (e.status !== 404) throw e; }
+      try {
+        const storedCustomer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(locked.paystackCustomerCode)}`);
+        // Older deployments may have stored an administrator's personal
+        // customer code. Only reuse it when its email matches this department.
+        if (clean(storedCustomer?.email).toLowerCase() === email) customer = storedCustomer;
+      } catch (e) { if (e.status !== 404) throw e; }
     }
     if (!customer) {
       try { customer = await paystackDepartmentRequest(`/customer/${encodeURIComponent(email)}`); }
@@ -666,8 +682,8 @@ router.post("/:slug/finance/dedicated-account", requireAuth, requireDepartmentAc
     if (customer?.customer_code) {
       const mapped = customer.metadata?.examcompassDepartmentId;
       if ((mapped && String(mapped) !== String(department._id)) || customer.metadata?.examcompassUserId || customer.metadata?.purpose === "student_wallet_funding") {
-        const e = new Error("This Paystack customer is already linked to another ExamCompass wallet. Use a unique department contact email.");
-        e.status = 409;
+        const e = new Error("This department contact email is already attached to another Paystack wallet. Enter a different official department email to continue.");
+        e.status = 409; e.code = "DEPARTMENT_CONTACT_EMAIL_IN_USE";
         throw e;
       }
     }
@@ -707,7 +723,7 @@ router.post("/:slug/finance/dedicated-account", requireAuth, requireDepartmentAc
     const account={id:Number(dva.id)||undefined,accountName:String(dva.account_name),accountNumber:String(dva.account_number),bankName:String(dva.bank?.name||""),bankSlug:String(dva.bank?.slug||dva.bank?.name||"").toLowerCase().replace(/\s+/g,"-"),currency:String(dva.currency||"NGN").toUpperCase(),active:true,assigned:Boolean(dva.assigned),createdAt:dva.created_at?new Date(dva.created_at):new Date(),consentAt:new Date(),consentedBy:idOf(req.user)};
     await DepartmentWallet.updateOne({_id:wallet._id},{$set:{paystackCustomerCode:String(customer.customer_code),dedicatedAccount:account},$unset:{dedicatedAccountCreationLockUntil:""}}); lockAcquired=false;
     return res.status(201).json({success:true,account:publicDepartmentDedicatedAccount(account),message:"The department dedicated bank account is ready."});
-  } catch(error) { if(lockAcquired) await DepartmentWallet.updateOne({department:(await getDepartment(req.params.slug))?._id},{$unset:{dedicatedAccountCreationLockUntil:""}}).catch(()=>{}); return res.status(error.status||502).json({success:false,message:error.message||"Unable to create department dedicated account"}); }
+  } catch(error) { if(lockAcquired) await DepartmentWallet.updateOne({department:(await getDepartment(req.params.slug))?._id},{$unset:{dedicatedAccountCreationLockUntil:""}}).catch(()=>{}); return res.status(error.status||502).json({success:false,code:error.code||undefined,message:error.message||"Unable to create department dedicated account"}); }
 });
 async function resolveDepartmentPayoutAccount(req, department) {
   const accountNumber=clean(req.body.accountNumber).replace(/\D/g,""); const bankCode=clean(req.body.bankCode);
