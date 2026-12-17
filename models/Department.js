@@ -59,6 +59,11 @@ const DepartmentSchema = new mongoose.Schema({
     whatsapp: { type: String, trim: true, maxlength: 500, default: "" }
   },
   published: { type: Boolean, default: true, index: true },
+  // Platform-level account state is independent of public website publishing.
+  accountStatus: { type: String, enum: ["active", "suspended"], default: "active", index: true },
+  accountStatusReason: { type: String, default: "" },
+  accountStatusChangedAt: { type: Date, default: null },
+  accountStatusChangedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
   // One-time department activation fee; legacy departments default to unpaid.
   activationFeePaid: { type: Boolean, default: false, index: true },
   activationFeeAmountNaira: { type: Number, default: 10000 },
@@ -67,6 +72,10 @@ const DepartmentSchema = new mongoose.Schema({
   activationFeeAuthorizationUrl: { type: String, default: "" },
   activationFeePaidAt: { type: Date, default: null },
   activationFeePaidBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+  activationFeeWaived: { type: Boolean, default: false, index: true },
+  activationFeeWaiverReason: { type: String, default: "" },
+  activationFeeWaivedAt: { type: Date, default: null },
+  activationFeeWaivedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
   staff: { type: [DepartmentStaffSchema], default: [] },
   pendingStaffInvitations: [{
     user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
