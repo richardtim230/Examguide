@@ -68,8 +68,10 @@ function requireAdmin(req, res, next) {
   next();
 }
 function requireGlobalAdmin(req, res, next) {
+  // Department finance controls are available to every authenticated admin,
+  // matching the access policy used by the rest of this finance control centre.
   const role = String(req.user?.role || '').toLowerCase().replace(/[ -]+/g, '_');
-  if (!['global_admin', 'super_admin', 'superadmin'].includes(role)) return res.status(403).json({ success: false, message: 'Global super-admin access required.' });
+  if (!['admin', 'superadmin', 'global_admin', 'super_admin'].includes(role)) return res.status(403).json({ success: false, message: 'Admin access required.' });
   next();
 }
 router.use(authMiddleware, requireAdmin);
