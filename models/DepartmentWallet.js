@@ -32,7 +32,7 @@ const DepartmentWalletSchema = new mongoose.Schema({
 const DepartmentWalletTransactionSchema = new mongoose.Schema({
   department: { type: mongoose.Schema.Types.ObjectId, ref: "Department", required: true, index: true },
   wallet: { type: mongoose.Schema.Types.ObjectId, ref: "DepartmentWallet", required: true },
-  type: { type: String, enum: ["funding", "credit_transfer", "adjustment", "staff_earning", "withdrawal", "withdrawal_reversal"], required: true },
+  type: { type: String, enum: ["funding", "credit_transfer", "adjustment", "admin_event", "staff_earning", "withdrawal", "withdrawal_reversal"], required: true },
   direction: { type: String, enum: ["credit", "debit"], required: true },
   amountNaira: { type: Number, default: 0, min: 0 },
   points: { type: Number, default: 0, min: 0 },
