@@ -26,7 +26,7 @@ const publicDepartmentFilter = {
   $or: [{ published: true }, { published: { $exists: false } }]
 };
 const idOf = user => String(user?._id || user?.id || "");
-const globalAdmin = user => ["admin", "superadmin"].includes(String(user?.role || "").toLowerCase());
+const globalAdmin = user => ["admin", "superadmin", "global_admin", "super_admin"].includes(String(user?.role || "").toLowerCase().replace(/[ -]+/g, "_"));
 const clean = value => String(value ?? "").trim();
 const slugify = value => clean(value).toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 63).replace(/-+$/g, "");
 
@@ -286,8 +286,10 @@ router.post("/:slug/staff/invite", requireAuth, async (req, res) => {
   try {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
-    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators can invite staff" });
-    if (!departmentIsActivated(department)) return activationRequiredResponse(res, department);
+    if (!(await membership(req, department, ["department_admin"]))) return res.status(403).json({ success: false, message: "Only department administrators and global administrators can invite staff" });
+    const invitedByGlobalAdmin = globalAdmin(req.user);
+    // Global administrators can manage staff without requiring the department's paid activation.
+    if (!departmentIsActivated(department) && !invitedByGlobalAdmin) return activationRequiredResponse(res, department);
     const role = clean(req.body.role);
     if (!["department_admin", "lecturer", "editor"].includes(role)) return res.status(400).json({ success: false, message: "Choose a valid department role" });
     let user;
@@ -305,7 +307,7 @@ router.post("/:slug/staff/invite", requireAuth, async (req, res) => {
         active: false, approved: false, status: "pending", emailVerified: false,
         resetPasswordToken: crypto.createHash("sha256").update(setupToken).digest("hex"),
         resetPasswordExpires: new Date(Date.now() + 48 * 60 * 60 * 1000),
-        meta: { pendingDepartmentRole: role }
+        meta: { pendingDepartmentRole: role, pendingDepartmentActivationBypass: invitedByGlobalAdmin }
       });
       user = createdUser;
       const portal = `https://${department.slug}.examguard.com.ng/department-staff-setup?token=${encodeURIComponent(setupToken)}&slug=${encodeURIComponent(department.slug)}`;
@@ -321,7 +323,7 @@ router.post("/:slug/staff/invite", requireAuth, async (req, res) => {
       if ((department.staff || []).some(s => String(s.user) === String(user._id))) return res.status(409).json({ success: false, message: "This user already has department access" });
       const token = crypto.randomBytes(32).toString("hex");
       department.pendingStaffInvitations = (department.pendingStaffInvitations || []).filter(x => String(x.user) !== String(user._id));
-      department.pendingStaffInvitations.push({ user: user._id, role, tokenHash: crypto.createHash("sha256").update(token).digest("hex"), expiresAt: new Date(Date.now()+48*60*60*1000) });
+      department.pendingStaffInvitations.push({ user: user._id, role, tokenHash: crypto.createHash("sha256").update(token).digest("hex"), expiresAt: new Date(Date.now()+48*60*60*1000), globalAdminBypass: invitedByGlobalAdmin });
       await department.save();
       const portal = `https://${department.slug}.examguard.com.ng/department-staff-setup?token=${encodeURIComponent(token)}&slug=${encodeURIComponent(department.slug)}&existing=1`;
       await sendEmail({ to: user.email, subject: `Accept your ${department.name} staff invitation`,
@@ -340,12 +342,12 @@ router.post("/:slug/staff/accept", async (req, res) => {
   try {
     const department = await getDepartment(req.params.slug);
     if (!department) return res.status(404).json({ success: false, message: "Department not found" });
-    if (!departmentIsActivated(department)) return activationRequiredResponse(res, department);
     const token = clean(req.body.token);
     if (!token) return res.status(400).json({ success: false, message: "Invitation token is required" });
     const hash = crypto.createHash("sha256").update(token).digest("hex");
     const pending = (department.pendingStaffInvitations || []).find(x => x.tokenHash === hash && x.expiresAt > new Date());
     if (pending) {
+      if (!departmentIsActivated(department) && !pending.globalAdminBypass) return activationRequiredResponse(res, department);
       const user = await User.findById(pending.user);
       if (!user) return res.status(404).json({ success: false, message: "Invited account no longer exists" });
       department.staff = (department.staff || []).filter(x => String(x.user) !== String(user._id));
@@ -358,10 +360,12 @@ router.post("/:slug/staff/accept", async (req, res) => {
     }
     const user = await User.findOne({ resetPasswordToken: hash, resetPasswordExpires: { $gt: new Date() } });
     if (!user || String(user.department) !== String(department._id)) return res.status(400).json({ success: false, message: "This invitation is invalid, expired or already used" });
+    if (!departmentIsActivated(department) && !user.meta?.pendingDepartmentActivationBypass) return activationRequiredResponse(res, department);
     const password = String(req.body.password || "");
     if (password.length < 10) return res.status(400).json({ success: false, message: "Choose a password with at least 10 characters" });
     user.password = await bcrypt.hash(password, 12); user.resetPasswordToken = undefined; user.resetPasswordExpires = undefined;
     user.active = true; user.approved = true; user.status = "active"; user.emailVerified = true; user.userType = "staff";
+    if (user.meta?.pendingDepartmentActivationBypass) { user.meta.pendingDepartmentActivationBypass = false; user.markModified("meta"); }
     await user.save();
     department.staff.push({ user: user._id, role: user.meta?.pendingDepartmentRole || "editor" });
     await department.save();
