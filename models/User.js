@@ -451,4 +451,10 @@ UserSchema.index(
   { unique: true, sparse: true }
 );
 
+// One bank account may be linked to only one ExamCompass account.
+UserSchema.index(
+  { "meta.accountVerification.bank.accountHash": 1 },
+  { unique: true, sparse: true, name: "unique_verified_bank_account_hash" }
+);
+
 export default mongoose.models.User || model("User", UserSchema);
