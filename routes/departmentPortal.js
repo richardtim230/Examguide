@@ -1,4 +1,5 @@
 import express from "express";
+import requireAccountActivation from "../middleware/requireAccountActivation.js";
 import mongoose from "mongoose";
 import Department from "../models/Department.js";
 import Faculty from "../models/Faculty.js";
@@ -1129,7 +1130,7 @@ router.get("/e-classroom/:slug/courses/:courseId", optionalAuth, async (req, res
   }
 });
 
-router.post("/e-classroom/:slug/courses/:courseId/enroll", authenticate, async (req, res) => {
+router.post("/e-classroom/:slug/courses/:courseId/enroll", authenticate, requireAccountActivation, async (req, res) => {
   try {
     const studentId = req.user?.id || req.user?._id;
     if (!studentId) return res.status(401).json({ success: false, message: "Please sign in to enrol" });
@@ -1157,7 +1158,7 @@ router.post("/e-classroom/:slug/courses/:courseId/enroll", authenticate, async (
   }
 });
 
-router.get("/e-classroom/:slug/courses/:courseId/classroom", authenticate, async (req, res) => {
+router.get("/e-classroom/:slug/courses/:courseId/classroom", authenticate, requireAccountActivation, async (req, res) => {
   try {
     const studentId = req.user?.id || req.user?._id;
     const student = await User.findById(studentId).select("_id role active status");

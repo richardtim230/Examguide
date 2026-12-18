@@ -1,4 +1,5 @@
 import express from "express";
+import requireAccountActivation from "../middleware/requireAccountActivation.js";
 import mongoose from "mongoose";
 import { authenticate } from "../middleware/authenticate.js";
 import User from "../models/User.js"; 
@@ -321,7 +322,7 @@ router.get("/dashboard/stats", authenticate, isStudent, async (req, res) => {
   }
 });
 
-router.get("/courses/:courseId/live-sessions", authenticate, isStudent, async (req, res) => {
+router.get("/courses/:courseId/live-sessions", authenticate, isStudent, requireAccountActivation, async (req, res) => {
   try {
     const { courseId } = req.params;
     const studentId = req.user.id;
@@ -444,7 +445,7 @@ router.post("/courses/:courseId/enroll", authenticate, isStudent, async (req, re
 // ===========================================
 // 5. ENTER COURSE WORKSPACE (include resources)
 // ===========================================
-router.get("/courses/:courseId/workspace", authenticate, isStudent, async (req, res) => {
+router.get("/courses/:courseId/workspace", authenticate, isStudent, requireAccountActivation, async (req, res) => {
   try {
     const { courseId } = req.params;
     const studentId = req.user.id;
@@ -528,7 +529,7 @@ router.get("/courses/:courseId/workspace", authenticate, isStudent, async (req, 
 // ===========================================
 // STUDENT: GET course resources (only for enrolled students)
 // ===========================================
-router.get("/courses/:courseId/resources", authenticate, isStudent, async (req, res) => {
+router.get("/courses/:courseId/resources", authenticate, isStudent, requireAccountActivation, async (req, res) => {
   try {
     const { courseId } = req.params;
     const studentId = req.user.id;
