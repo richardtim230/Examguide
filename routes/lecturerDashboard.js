@@ -922,6 +922,155 @@ router.delete("/courses/:id", authenticate, isLecturer, async (req, res) => {
   }
 });
 
+// Fetch one complete question/assignment record for the lecturer editor.
+router.get("/questions/:questionId", authenticate, isLecturer, async (req, res) => {
+  try {
+    const { questionId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(questionId)) {
+      return res.status(400).json({ success: false, message: "Invalid question ID." });
+    }
+
+    const lecturer = await User.findById(req.user.id).select("questions");
+    if (!lecturer) return res.status(404).json({ success: false, message: "Lecturer not found." });
+
+    const ownsQuestion = (lecturer.questions || []).some(item => {
+      const itemId = item?._id ? String(item._id) : String(item);
+      return itemId === String(questionId);
+    });
+    if (!ownsQuestion) {
+      return res.status(403).json({ success: false, message: "Access denied. You do not own this assignment." });
+    }
+
+    const question = await Questions.findById(questionId).lean();
+    if (!question) return res.status(404).json({ success: false, message: "Assignment not found." });
+
+    return res.json({ success: true, question: {
+      _id: question._id,
+      title: question.title || question.question || "",
+      question: question.question || question.title || "",
+      description: question.description || "",
+      instructions: question.instructions || "",
+      type: question.type || "assignment",
+      course: question.course || null,
+      answer: question.answer || "",
+      explanation: question.explanation || "",
+      maxScore: question.maxScore ?? 100,
+      dueDate: question.dueDate || null,
+      questionImage: question.questionImage || "",
+      options: Array.isArray(question.options) ? question.options : [],
+      createdAt: question.createdAt || null,
+      updatedAt: question.updatedAt || null
+    }});
+  } catch (error) {
+    console.error("Fetch lecturer question details error:", error);
+    return res.status(500).json({ success: false, message: "Unable to fetch assignment details." });
+  }
+});
+
+// Update an existing question/assignment. Uses the same lecturer-owned record
+// and the same /api/lecturer/questions/:questionId path as the detail endpoint.
+router.put("/questions/:questionId", authenticate, isLecturer, uploadToMemory.single("questionImage"), async (req, res) => {
+  try {
+    const { questionId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(questionId)) {
+      return res.status(400).json({ success: false, message: "Invalid question ID." });
+    }
+
+    const lecturer = await User.findById(req.user.id).select("questions");
+    if (!lecturer) return res.status(404).json({ success: false, message: "Lecturer not found." });
+
+    const ownsQuestion = (lecturer.questions || []).some(item => {
+      const itemId = item?._id ? String(item._id) : String(item);
+      return itemId === String(questionId);
+    });
+    if (!ownsQuestion) {
+      return res.status(403).json({ success: false, message: "Access denied. You do not own this assignment." });
+    }
+
+    const question = await Questions.findById(questionId);
+    if (!question) return res.status(404).json({ success: false, message: "Assignment not found." });
+
+    const body = req.body || {};
+    const has = key => Object.prototype.hasOwnProperty.call(body, key);
+    if (has("title")) {
+      question.title = String(body.title || "").trim();
+      // The lecturer dashboard uses the title as the main assignment prompt.
+      if (!has("question") || !String(body.question || "").trim()) question.question = question.title;
+    }
+    if (has("question")) question.question = String(body.question || "");
+    if (has("description")) question.description = String(body.description || "");
+    if (has("instructions")) question.instructions = String(body.instructions || "");
+    if (has("answer")) question.answer = String(body.answer || "");
+    if (has("explanation")) question.explanation = String(body.explanation || "");
+    if (has("type")) question.type = String(body.type || "assignment");
+
+    if (has("maxScore")) {
+      const score = Number(body.maxScore);
+      if (!Number.isFinite(score) || score < 0) {
+        return res.status(400).json({ success: false, message: "Maximum score must be a valid non-negative number." });
+      }
+      question.maxScore = score;
+    }
+
+    if (has("dueDate")) {
+      if (!body.dueDate) question.dueDate = null;
+      else {
+        const parsedDate = new Date(body.dueDate);
+        if (Number.isNaN(parsedDate.getTime())) {
+          return res.status(400).json({ success: false, message: "Please provide a valid due date." });
+        }
+        question.dueDate = parsedDate;
+      }
+    }
+
+    if (has("options")) {
+      let options = body.options;
+      if (typeof options === "string") {
+        try { options = JSON.parse(options); }
+        catch { return res.status(400).json({ success: false, message: "Options must be valid JSON." }); }
+      }
+      if (!Array.isArray(options)) {
+        return res.status(400).json({ success: false, message: "Options must be an array." });
+      }
+      question.options = options.map(option => ({
+        text: String(option?.text || ""),
+        image: String(option?.image || ""),
+        isCorrect: Boolean(option?.isCorrect)
+      }));
+    }
+
+    if (req.file) {
+      const uploadedImage = await uploadImageToCloudinary(req.file, "course-resources/assignment-images");
+      question.questionImage = uploadedImage.url;
+    } else if (has("questionImage")) {
+      question.questionImage = String(body.questionImage || "");
+    }
+
+    await question.save();
+    const saved = question.toObject();
+    return res.json({ success: true, message: "Assignment updated successfully.", question: {
+      _id: saved._id,
+      title: saved.title || saved.question || "",
+      question: saved.question || saved.title || "",
+      description: saved.description || "",
+      instructions: saved.instructions || "",
+      type: saved.type || "assignment",
+      course: saved.course || null,
+      answer: saved.answer || "",
+      explanation: saved.explanation || "",
+      maxScore: saved.maxScore ?? 100,
+      dueDate: saved.dueDate || null,
+      questionImage: saved.questionImage || "",
+      options: Array.isArray(saved.options) ? saved.options : [],
+      createdAt: saved.createdAt || null,
+      updatedAt: saved.updatedAt || null
+    }});
+  } catch (error) {
+    console.error("Update lecturer question error:", error);
+    return res.status(500).json({ success: false, message: "Unable to update assignment.", error: error.message });
+  }
+});
+
 router.get("/questions", authenticate, isLecturer, async (req, res) => {
   try {
     const lecturerId = req.user.id;
@@ -1002,12 +1151,19 @@ router.get("/questions", authenticate, isLecturer, async (req, res) => {
       count: questions.length,
       questions: questions.map(q => ({
         _id: q._id || null,
-        question: q.question || q.text || '',
+        title: q.title || q.question || q.text || '',
+        question: q.question || q.text || q.title || '',
+        description: q.description || '',
+        instructions: q.instructions || '',
         type: q.type || "multiple_choice",
         course: q.course || null,
         answer: q.answer || q.correctAnswer || '',
+        explanation: q.explanation || '',
+        maxScore: q.maxScore ?? 100,
+        dueDate: q.dueDate || null,
+        questionImage: q.questionImage || '',
         options: Array.isArray(q.options) ? q.options : [],
-        createdAt: q.createdAt || q.createdAt || new Date()
+        createdAt: q.createdAt || new Date()
       }))
     });
   } catch (e) {
@@ -1029,7 +1185,9 @@ router.post("/questions", authenticate, isLecturer, async (req, res) => {
     maxScore,
     type,
     options,
-    answer
+    answer,
+    explanation,
+    questionImage
 } = req.body;
     
     if (!question || !course) {
@@ -1053,10 +1211,13 @@ const newQuestionData = {
     options: Array.isArray(options)
         ? options.map(o => ({
               text: o.text || "",
-              image: o.image || ""
+              image: o.image || "",
+              isCorrect: Boolean(o.isCorrect)
           }))
         : [],
     answer: answer || "",
+    explanation: explanation || "",
+    questionImage: questionImage || "",
 
     course: mongoose.Types.ObjectId.isValid(course)
         ? new mongoose.Types.ObjectId(course)
@@ -2454,7 +2615,7 @@ router.get("/assignments/:assignmentId", authenticate, isLecturer, async (req, r
     const lecturerId = req.user.id;
 
     const assignment = await Questions.findById(assignmentId)
-      .select("title question description dueDate course createdAt type");
+      .select("title question description instructions dueDate course createdAt updatedAt type answer explanation maxScore options questionImage");
 
     if (!assignment) {
       return res.status(404).json({ message: "Assignment not found" });
@@ -2474,12 +2635,19 @@ router.get("/assignments/:assignmentId", authenticate, isLecturer, async (req, r
         _id: assignment._id,
         title: assignment.title || "Assignment",
         question: assignment.question,
-        description: assignment.description,
+        description: assignment.description || "",
+        instructions: assignment.instructions || "",
+        answer: assignment.answer || "",
+        explanation: assignment.explanation || "",
+        maxScore: assignment.maxScore ?? 100,
+        options: Array.isArray(assignment.options) ? assignment.options : [],
+        questionImage: assignment.questionImage || "",
         dueDate: assignment.dueDate,
-        courseCode: course.code,
-        courseName: course.title,
+        courseCode: course?.code || "",
+        courseName: course?.title || "",
         type: assignment.type,
-        createdAt: assignment.createdAt
+        createdAt: assignment.createdAt,
+        updatedAt: assignment.updatedAt
       }
     });
 
