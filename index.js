@@ -32,6 +32,8 @@ import studentRouter from "./routes/studentDashboard.js";
 import chatbotRoutes from "./routes/chatbot.js";
 import authMiddleware from "./middleware/auth.js";
 import authRouter from './routes/auth.js';
+import accountVerificationRoutes from './routes/accountVerification.js';
+import requireAccountActivation from './middleware/requireAccountActivation.js';
 import { loadFaceModels } from './lib/face-verify-setup.js';
 
 
@@ -548,6 +550,7 @@ mongoose.connect(MONGODB_URI)
   .catch(err => console.error("MongoDB error", err));
 
 app.use("/api/users", usersRoutes);
+app.use("/api/account-verification", accountVerificationRoutes);
 
 // Institution directory for the central academic administration page.
 app.get("/api/institutions", async (req, res) => {
@@ -4123,7 +4126,7 @@ process.on("SIGTERM", gracefulShutdown);
 
 server.listen(process.env.PORT || 10000, ()=>console.log("Server with live class running!"));
 app.use('/api/auth', authRouter);
-app.use("/api/ai", aiMaterialRoutes);
+app.use("/api/ai", requireAccountActivation, aiMaterialRoutes);
 app.use("/api/superadmin", superadminRoutes);
 app.use("/api/blogger", bloggerAuthRoutes);
 app.use("/uploads/blogger", express.static(path.join(process.cwd(), "uploads/blogger")));
@@ -4177,7 +4180,7 @@ app.use("/api/department-portal", departmentPortalRoutes);
 app.use("/api", postsRoutes);
 app.use("/api/exam-reports", examReportsRouter);
 app.use("/api/ai-practice", aiPracticeRoutes);
-app.use("/api/studypadi/ai", studypadiAiRoutes);
+app.use("/api/studypadi/ai", requireAccountActivation, studypadiAiRoutes);
 app.use("/api/exam-set", examSetRoutes);
 app.use('/api/admin/wallet', adminWalletRoutes);
 app.use("/api/cbt-questions", cbtQuestionsRoutes);
@@ -4188,7 +4191,7 @@ app.use("/api/student", studentAuthRoutes);
 app.use("/uploads/liveclass", express.static(path.join(process.cwd(), "uploads/liveclass"))); // Serve files publicly
 app.use("/api/liveclass", liveclassRoutes);
 app.use("/api/lecturenotes", lectureNotesRoutes);
-app.use("/api/ai-chat", aiChatRoutes);
+app.use("/api/ai-chat", requireAccountActivation, aiChatRoutes);
 app.use("/api/tasks", tasksRoutes);
 app.use("/api/studypadi", studypadiRoutes);
 app.use("/api/resources", resourcesGridFSRoutes);
