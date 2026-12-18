@@ -328,7 +328,7 @@ router.get("/courses/:courseId/live-sessions", authenticate, isStudent, async (r
 
     // Verify student is enrolled in this course
     const lecturer = await User.findOne(
-      { role: "tutor", students: studentId, "courses._id": courseId },
+      { courses: { $elemMatch: { _id: courseId, students: studentId } } },
       "courses"
     );
 
@@ -337,7 +337,7 @@ router.get("/courses/:courseId/live-sessions", authenticate, isStudent, async (r
     }
 
     const course = lecturer.courses.find(c => c._id.toString() === courseId);
-    if (!course || !course.students.some(id => id.toString() === studentId.toString())) {
+    if (!course || !course.students || !course.students.some(id => id.toString() === studentId.toString())) {
       return res.status(403).json({ message: "Access denied. You are not enrolled in this course." });
     }
 
@@ -416,7 +416,7 @@ router.post("/courses/:courseId/enroll", authenticate, isStudent, async (req, re
     const { courseId } = req.params;
     const studentId = req.user.id;
 
-    const approvedTutor = await User.findOne({ role: "tutor", students: studentId, "courses._id": courseId }).select("_id");
+    const approvedTutor = await User.findOne({ courses: { $elemMatch: { _id: courseId, students: studentId } } }).select("_id");
     if (!approvedTutor) {
       return res.status(403).json({ message: "You can only enrol in courses offered by a tutor who has approved your request." });
     }
@@ -450,7 +450,7 @@ router.get("/courses/:courseId/workspace", authenticate, isStudent, async (req, 
     const studentId = req.user.id;
 
     const lecturer = await User.findOne(
-      { role: "tutor", students: studentId, "courses._id": courseId },
+      { courses: { $elemMatch: { _id: courseId, students: studentId } } },
       "fullname email courses exams"
     );
 
@@ -534,7 +534,7 @@ router.get("/courses/:courseId/resources", authenticate, isStudent, async (req, 
     const studentId = req.user.id;
 
     const lecturer = await User.findOne(
-      { role: "tutor", students: studentId, "courses._id": courseId },
+      { courses: { $elemMatch: { _id: courseId, students: studentId } } },
       "courses"
     );
 
