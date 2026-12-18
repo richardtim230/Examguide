@@ -37,44 +37,23 @@ router.use((req, res, next) => {
   next();
 });
 
-// Lecturer access supports both platform-level lecturers/tutors and users
-// explicitly assigned the Lecturer role inside a department portal. Department
-// membership is checked against MongoDB on every protected request; a role sent
-// by the browser or stored in an old JWT is never trusted for this decision.
 const isLecturer = async (req, res, next) => {
   try {
     const userId = req.user?.id || req.user?._id;
-    if (!userId) {
-      return res.status(401).json({ message: "Authentication required." });
-    }
-
+    if (!userId) return res.status(401).json({ message: "Authentication required." });
     const platformRole = String(req.user?.role || "").trim().toLowerCase();
-    if (["lecturer", "tutor", "admin", "superadmin"].includes(platformRole)) {
-      return next();
-    }
-
-    // Confirm the account still exists and is active before checking its
-    // department assignment. This also prevents access through stale tokens.
+    if (["lecturer", "tutor", "admin", "superadmin"].includes(platformRole)) return next();
     const account = await User.findById(userId).select("_id active status").lean();
     if (!account || account.active === false || account.status === "banned") {
       return res.status(403).json({ message: "This account is inactive or unavailable." });
     }
-
     const lecturerAssignment = await Department.findOne({
       staff: { $elemMatch: { user: userId, role: "lecturer" } }
     }).select("_id name slug").lean();
-
     if (!lecturerAssignment) {
-      return res.status(403).json({
-        message: "Access denied. This account is not assigned as a lecturer in an active department."
-      });
+      return res.status(403).json({ message: "Access denied. This account is not assigned as a lecturer in an active department." });
     }
-
-    req.departmentLecturer = {
-      departmentId: lecturerAssignment._id,
-      departmentName: lecturerAssignment.name,
-      departmentSlug: lecturerAssignment.slug
-    };
+    req.departmentLecturer = { departmentId: lecturerAssignment._id, departmentName: lecturerAssignment.name, departmentSlug: lecturerAssignment.slug };
     return next();
   } catch (error) {
     console.error("Lecturer authorization error:", error);
