@@ -1,5 +1,7 @@
 import express from 'express';
 import mongoose from 'mongoose';
+import fetch from 'node-fetch';
+import crypto from 'crypto';
 import User from '../models/User.js';
 import authMiddleware from '../middleware/auth.js';
 
@@ -71,6 +73,81 @@ router.get('/students/:id', async (req,res) => {
     if (!user || !user.meta?.accountVerification) return res.status(404).json({success:false,message:'Activation record not found.'});
     res.json({success:true,student:pack(user)});
   } catch (error) { res.status(500).json({success:false,message:'Unable to load student activation record.'}); }
+});
+
+
+// Recheck a student's existing activation reference directly with Paystack.
+// This endpoint never accepts a client-supplied reference and never approves
+// based only on a browser callback. The stored reference, metadata, amount,
+// currency and transaction status must all match before activation.
+router.post('/students/:id/check-payment', async (req,res) => {
+  const studentId = req.params.id;
+  if (!mongoose.isValidObjectId(studentId)) return res.status(400).json({success:false,message:'Invalid student ID.'});
+  if (!process.env.PAYSTACK_SECRET_KEY) return res.status(503).json({success:false,message:'Paystack is not configured on the server.'});
+  let reference = '';
+  try {
+    const user = await User.findById(studentId);
+    if (!user || !user.meta?.accountVerification) return res.status(404).json({success:false,message:'Student activation record not found.'});
+    const v = user.meta.accountVerification;
+    const a = v.activation || {};
+    if (a.activated) return res.json({success:true,activated:true,alreadyProcessed:true,message:'This account is already activated.',creditPoints:Number(user.creditPoints)||0});
+    reference = String(a.paymentReference || '').trim();
+    if (!reference) return res.status(409).json({success:false,message:'No activation payment reference is saved for this student. The student must initiate payment first.'});
+    if (!v.email?.verified || !v.academics?.verified || !v.bank?.verified) return res.status(409).json({success:false,message:'The student has not completed all email, academic and bank verification steps.'});
+
+    const response = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
+      headers:{Authorization:`Bearer ${process.env.PAYSTACK_SECRET_KEY}`},
+      signal:AbortSignal.timeout(20000)
+    });
+    const payload = await response.json().catch(()=>({}));
+    if (!response.ok || payload.status !== true || !payload.data) throw new Error(payload.message || 'Paystack could not verify this reference.');
+    const tx = payload.data;
+    const metadata = tx.metadata || {};
+    const checks = {
+      status: tx.status === 'success',
+      currency: String(tx.currency || '').toUpperCase() === 'NGN',
+      amount: Number(tx.amount) >= 50000,
+      reference: String(tx.reference || '') === reference,
+      purpose: String(metadata.purpose || '') === 'account_activation',
+      owner: String(metadata.userId || '') === String(user._id)
+    };
+    const checkedAt = new Date();
+    if (!Object.values(checks).every(Boolean)) {
+      const reasons = Object.entries(checks).filter(([,ok])=>!ok).map(([key])=>key);
+      await User.updateOne({_id:user._id,'meta.accountVerification.activation.paymentReference':reference},{$set:{
+        'meta.accountVerification.activation.lastVerificationAttemptAt':checkedAt,
+        'meta.accountVerification.activation.lastVerificationError':`Paystack check did not pass: ${reasons.join(', ')}.`,
+        'meta.accountVerification.activation.paymentStatus':tx.status || 'pending'
+      }});
+      return res.status(409).json({success:false,verified:false,checks,message:`Payment not approved. Paystack check failed: ${reasons.join(', ')}. No account activation or credit was applied.`,paystackStatus:tx.status||'unknown'});
+    }
+
+    // Atomic guard prevents duplicate activation credits if callback/webhook/admin
+    // verification happen concurrently.
+    const result = await User.updateOne({
+      _id:user._id,
+      'meta.accountVerification.activation.paymentReference':reference,
+      'meta.accountVerification.activation.activated':{$ne:true}
+    },{
+      $inc:{creditPoints:100},
+      $set:{
+        'meta.accountVerification.activation.activated':true,
+        'meta.accountVerification.activation.paymentStatus':'paid',
+        'meta.accountVerification.activation.activatedAt':checkedAt,
+        'meta.accountVerification.activation.paystackTransactionId':String(tx.id || ''),
+        'meta.accountVerification.activation.lastVerificationAttemptAt':checkedAt,
+        'meta.accountVerification.activation.lastVerificationError':''
+      },
+      $push:{rewardHistory:{key:`account-activation:${user._id}`,type:'account_activation_bonus',title:'Account Activation Bonus',points:100,date:checkedAt,by:'admin_paystack_verification',referenceId:reference,status:'credited'}}
+    });
+    const fresh = await User.findById(user._id).select('creditPoints').lean();
+    const activated = result.modifiedCount === 1;
+    return res.json({success:true,verified:true,activated:true,alreadyProcessed:!activated,creditPoints:Number(fresh?.creditPoints)||0,bonusPoints:activated?100:0,transactionId:String(tx.id||''),message:activated?'Paystack confirmed the successful ₦500 payment. The student account has been activated and 100 welcome points credited.':'Payment was already processed; no duplicate credit was added.'});
+  } catch (error) {
+    if (reference) await User.updateOne({_id:studentId,'meta.accountVerification.activation.paymentReference':reference},{$set:{'meta.accountVerification.activation.lastVerificationAttemptAt':new Date(),'meta.accountVerification.activation.lastVerificationError':String(error.message||'Paystack verification failed.').slice(0,300)}}).catch(()=>{});
+    console.error('[AdminAccountActivation] Paystack check:',error.message);
+    return res.status(502).json({success:false,verified:false,message:error.message||'Unable to verify this payment with Paystack.'});
+  }
 });
 
 export default router;
