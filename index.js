@@ -395,6 +395,8 @@ const devOrigins = [
   "https://registrar.examguard.com.ng",
   "https://newschapp.vercel.app",
   "https://oau.examguard.com.ng",
+  "https://www.oau.examguard.com.ng",
+  "https://examguard.com.ng",
   "https://examguard.goldlincschools.com.ng"
 ];
 
