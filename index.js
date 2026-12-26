@@ -444,9 +444,10 @@ function isAllowedOrigin(origin) {
 
 const corsOptions = {
   origin: function (origin, callback) {
-    if (isAllowedOrigin(origin)) return callback(null, true);
-    return callback(new Error("CORS policy: This origin is not allowed: " + origin));
-  },
+  if (isAllowedOrigin(origin)) return callback(null, true);
+  console.warn("CORS blocked origin:", origin);
+  return callback(null, false);
+},
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization", "Accept", "X-Requested-With"],
   exposedHeaders: ["Authorization"], // expose if your API returns auth headers
