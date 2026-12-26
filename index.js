@@ -397,6 +397,7 @@ const devOrigins = [
   "https://oau.examguard.com.ng",
   "https://www.oau.examguard.com.ng",
   "https://examguard.com.ng",
+  "https://new-sch-app-je3v-d67h8okf2-richardtim230s-projects.vercel.app",
   "https://examguard.goldlincschools.com.ng"
 ];
 
