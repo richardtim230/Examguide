@@ -316,6 +316,7 @@ import aiPracticeRoutes from "./routes/aiPractice.js";
 import studentAuthRoutes from "./routes/studentAuth.js";
 import oauWizardChatRoutes from "./routes/oauWizardChat.js";
 import examSetRoutes from "./routes/examSet.js";
+import streakRoutes from "./routes/streak.js";
 import cbtQuestionsRoutes from "./routes/cbtQuestions.js";
 const memStorage = multer.memoryStorage();
 import pastQuestionsRoute from "./routes/pastQuestion.js";
@@ -328,7 +329,6 @@ import subcoursesRouter from "./routes/subcourses.js";
 import rccgUsersRouter from "./routes/rccg_users.js";
 import adminWalletRoutes from './routes/adminWallet.js';
 import adminAccountActivationRoutes from './routes/adminAccountActivation.js';
-import streakRoutes from "./routes/streak.js";
 
 
 router.post(
@@ -4190,6 +4190,7 @@ app.use("/api/exam-reports", examReportsRouter);
 app.use("/api/ai-practice", aiPracticeRoutes);
 app.use("/api/studypadi/ai", requireAccountActivation, studypadiAiRoutes);
 app.use("/api/exam-set", examSetRoutes);
+app.use("/api/streak", streakRoutes);
 app.use('/api/admin/wallet', adminWalletRoutes);
 app.use('/api/admin/account-activation', adminAccountActivationRoutes);
 app.use("/api/cbt-questions", cbtQuestionsRoutes);
@@ -4220,7 +4221,6 @@ app.use("/api/subcourses", subcoursesRouter); // new subcourses endpoints
 app.use("/api/publishers", publishersRouter);
 app.use("/api/schools", schoolRegistrationRoutes);
 app.use('/api', assignmentsRouter);
-app.use("/api/streak", streakRoutes);
 app.use("/api/ambassadors", ambassadorRoutes);
 app.use("/api/wallet", walletRoutes);
 app.use("/api/banks", banksRoutes);
