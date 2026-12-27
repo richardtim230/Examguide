@@ -328,6 +328,7 @@ import subcoursesRouter from "./routes/subcourses.js";
 import rccgUsersRouter from "./routes/rccg_users.js";
 import adminWalletRoutes from './routes/adminWallet.js';
 import adminAccountActivationRoutes from './routes/adminAccountActivation.js';
+import streakRoutes from "./routes/streak.js";
 
 
 router.post(
@@ -4219,6 +4220,7 @@ app.use("/api/subcourses", subcoursesRouter); // new subcourses endpoints
 app.use("/api/publishers", publishersRouter);
 app.use("/api/schools", schoolRegistrationRoutes);
 app.use('/api', assignmentsRouter);
+app.use("/api/streak", streakRoutes);
 app.use("/api/ambassadors", ambassadorRoutes);
 app.use("/api/wallet", walletRoutes);
 app.use("/api/banks", banksRoutes);
