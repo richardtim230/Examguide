@@ -177,6 +177,12 @@ AssignmentSubmissionSchema.index({
   assignment: 1
 });
 
+// Supports the lecturer submissions list sorted newest-first for one assignment.
+AssignmentSubmissionSchema.index({
+  assignment: 1,
+  submittedAt: -1
+});
+
 AssignmentSubmissionSchema.index({
   course: 1,
   status: 1

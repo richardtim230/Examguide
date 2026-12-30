@@ -72,4 +72,8 @@ const QuestionsSchema = new mongoose.Schema({
   }
 }, { timestamps: true });
 
+// Supports course workspace question and assignment lookups.
+QuestionsSchema.index({ course: 1, type: 1 });
+QuestionsSchema.index({ course: 1, createdAt: -1 });
+
 export default mongoose.models.Questions || mongoose.model("Questions", QuestionsSchema);
