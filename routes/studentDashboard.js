@@ -453,7 +453,7 @@ router.get("/courses/:courseId/workspace", authenticate, isStudent, requireAccou
     const lecturer = await User.findOne(
       { courses: { $elemMatch: { _id: courseId, students: studentId } } },
       "fullname email courses exams"
-    );
+    ).lean();
 
     if (!lecturer) {
       return res.status(404).json({ message: "Course not found." });
@@ -469,27 +469,26 @@ router.get("/courses/:courseId/workspace", authenticate, isStudent, requireAccou
         return res.status(403).json({ message: "Access denied. You must register for this course first." });
     }
 
-    const activeExamSets = await QuestionSet.find({
-        createdBy: lecturer._id,
-        status: "ACTIVE"
-    })
-    .select("-questions")
-    .lean();
-
     const activeLegacyExams = (lecturer.exams || []).filter(exam =>
       exam.course && exam.course.toString() === courseId && exam.status === "ACTIVE"
     );
 
-    const questions = await Questions.find({
-        course: courseId
-    }).select("-answer").lean();
+    // Fetch independent workspace collections concurrently and use lean documents
+    // because this endpoint only serializes data; it does not modify documents.
+    const [activeExamSets, questions] = await Promise.all([
+      QuestionSet.find({
+        createdBy: lecturer._id,
+        status: "ACTIVE"
+      }).select("-questions").lean(),
+      Questions.find({ course: courseId }).select("-answer").lean()
+    ]);
 
-    const submissions = await AssignmentSubmission.find({
-        student: studentId,
-        assignment: {
-            $in: questions.map(q => q._id)
-        }
-    }).select("assignment status submittedAt grade");
+    const submissions = questions.length
+      ? await AssignmentSubmission.find({
+          student: studentId,
+          assignment: { $in: questions.map(q => q._id) }
+        }).select("assignment status submittedAt grade").lean()
+      : [];
 
     const submissionMap = {};
     submissions.forEach(sub => {

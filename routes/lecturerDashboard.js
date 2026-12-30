@@ -2615,14 +2615,18 @@ router.get("/assignments/:assignmentId", authenticate, isLecturer, async (req, r
     const lecturerId = req.user.id;
 
     const assignment = await Questions.findById(assignmentId)
-      .select("title question description instructions dueDate course createdAt updatedAt type answer explanation maxScore options questionImage");
+      .select("title question description instructions dueDate course createdAt updatedAt type answer explanation maxScore options questionImage")
+      .lean();
 
     if (!assignment) {
       return res.status(404).json({ message: "Assignment not found" });
     }
 
-    const lecturer = await User.findById(lecturerId).select("courses");
-    const courseExists = lecturer.courses.some(c => c._id.toString() === assignment.course.toString());
+    const lecturer = await User.findById(lecturerId).select("courses").lean();
+    if (!lecturer) {
+      return res.status(404).json({ message: "Lecturer not found" });
+    }
+    const courseExists = (lecturer.courses || []).some(c => c._id.toString() === assignment.course.toString());
 
     if (!courseExists) {
       return res.status(403).json({ message: "Access denied. You do not own this assignment." });
@@ -2666,14 +2670,19 @@ router.get("/assignments/:assignmentId/submissions", authenticate, isLecturer, a
     const { assignmentId } = req.params;
     const lecturerId = req.user.id;
 
-    const assignment = await Questions.findById(assignmentId).select("course");
+    const [assignment, lecturer] = await Promise.all([
+      Questions.findById(assignmentId).select("course").lean(),
+      User.findById(lecturerId).select("courses").lean()
+    ]);
 
     if (!assignment) {
       return res.status(404).json({ message: "Assignment not found" });
     }
+    if (!lecturer) {
+      return res.status(404).json({ message: "Lecturer not found" });
+    }
 
-    const lecturer = await User.findById(lecturerId).select("courses");
-    const courseExists = lecturer.courses.some(c => c._id.toString() === assignment.course.toString());
+    const courseExists = (lecturer.courses || []).some(c => c._id.toString() === assignment.course.toString());
 
     if (!courseExists) {
       return res.status(403).json({ message: "Access denied" });
@@ -2840,14 +2849,19 @@ router.get("/assignments/:assignmentId/statistics", authenticate, isLecturer, as
     const { assignmentId } = req.params;
     const lecturerId = req.user.id;
 
-    const assignment = await Questions.findById(assignmentId).select("course");
+    const [assignment, lecturer] = await Promise.all([
+      Questions.findById(assignmentId).select("course").lean(),
+      User.findById(lecturerId).select("courses").lean()
+    ]);
 
     if (!assignment) {
       return res.status(404).json({ message: "Assignment not found" });
     }
+    if (!lecturer) {
+      return res.status(404).json({ message: "Lecturer not found" });
+    }
 
-    const lecturer = await User.findById(lecturerId).select("courses");
-    const courseExists = lecturer.courses.some(c => c._id.toString() === assignment.course.toString());
+    const courseExists = (lecturer.courses || []).some(c => c._id.toString() === assignment.course.toString());
 
     if (!courseExists) {
       return res.status(403).json({ message: "Access denied" });
@@ -3182,13 +3196,13 @@ router.get("/courses/:courseId/overview", authenticate, isLecturer, async (req, 
     const lecturerId = req.user.id;
 
     // Find the lecturer's course
-    const lecturer = await User.findById(lecturerId);
+    const lecturer = await User.findById(lecturerId).select("courses results").lean();
     
     if (!lecturer) {
       return res.status(404).json({ message: "Lecturer not found" });
     }
 
-    const course = lecturer.courses.id(courseId);
+    const course = (lecturer.courses || []).find(c => c._id.toString() === courseId);
 
     if (!course) {
       return res.status(404).json({ message: "Course not found" });
@@ -3197,17 +3211,11 @@ router.get("/courses/:courseId/overview", authenticate, isLecturer, async (req, 
     // Count enrolled students
     const enrolledCount = course.students ? course.students.length : 0;
 
-    // Count active assignments
-    const assignments = await Questions.countDocuments({
-      course: courseId,
-      type: "assignment"
-    });
-
-    // Count active exam sets
-    const examSets = await QuestionSet.countDocuments({
-      createdBy: lecturerId,
-      status: "ACTIVE"
-    });
+    // Run independent counts concurrently to reduce workspace response time.
+    const [assignments, examSets] = await Promise.all([
+      Questions.countDocuments({ course: courseId, type: "assignment" }),
+      QuestionSet.countDocuments({ createdBy: lecturerId, status: "ACTIVE" })
+    ]);
 
     // Calculate average performance (if results exist)
     const results = lecturer.results || [];
