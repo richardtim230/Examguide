@@ -79,7 +79,8 @@ const isMedia = (mimeType) => {
   return mimeType.startsWith('video/') || mimeType.startsWith('audio/');
 };
 
-// Upload image to Cloudinary
+// Upload any supported image, document or media file to Cloudinary.
+// MongoDB stores only the returned URL and file metadata.
 const uploadImageToCloudinary = (file) => {
   return new Promise((resolve, reject) => {
     const stream = cloudinary.v2.uploader.upload_stream(
@@ -700,8 +701,8 @@ router.post(
             // Upload images to Cloudinary
             attachment = await uploadImageToCloudinary(req.file);
           } else if (isDocument(req.file.mimetype) || isMedia(req.file.mimetype)) {
-            // Upload documents and media to GridFS
-            attachment = await uploadFileToGridFS(req.file);
+            // Upload documents and media to Cloudinary as well.
+            attachment = await uploadImageToCloudinary(req.file);
           } else {
             return res.status(400).json({
               message: "Unsupported file type. Please upload images, documents (PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX), or media files (MP4, MP3, WebM)."

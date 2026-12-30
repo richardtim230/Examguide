@@ -1892,14 +1892,17 @@ router.post("/courses/:courseId/resources", authenticate, isLecturer, uploadToMe
 
     let attachmentMeta;
 
-    // Image -> Cloudinary; documents/media -> GridFS
+    // Store images, documents and media in Cloudinary; MongoDB stores only file metadata and URLs.
     if (isImage(req.file.mimetype)) {
       attachmentMeta = await uploadImageToCloudinary(req.file, `course-resources/${String(courseId)}`);
       // Keep a reference to label and uploadedAt
       attachmentMeta.label = label;
       attachmentMeta.uploadedAt = new Date();
     } else if (isDocument(req.file.mimetype) || isMedia(req.file.mimetype)) {
-      attachmentMeta = await uploadFileToGridFS(req.file);
+      attachmentMeta = await uploadImageToCloudinary(
+        req.file,
+        `course-resources/${String(courseId)}`
+      );
       attachmentMeta.label = label;
       attachmentMeta.uploadedAt = new Date();
     } else {
@@ -1917,7 +1920,7 @@ router.post("/courses/:courseId/resources", authenticate, isLecturer, uploadToMe
       url: attachmentMeta.url,
       storageType: attachmentMeta.storageType,
       publicId: attachmentMeta.publicId || null,
-      fileId: attachmentMeta.fileId || null, // gridfs id
+      fileId: attachmentMeta.fileId || null, // retained only for legacy GridFS resources
       uploadedAt: attachmentMeta.uploadedAt || new Date()
     };
 
@@ -2632,7 +2635,7 @@ router.get("/assignments/:assignmentId", authenticate, isLecturer, async (req, r
       return res.status(403).json({ message: "Access denied. You do not own this assignment." });
     }
 
-    const course = lecturer.courses.id(assignment.course);
+    const course = (lecturer.courses || []).find(c => c._id?.toString() === assignment.course?.toString());
 
     res.json({
       assignment: {
