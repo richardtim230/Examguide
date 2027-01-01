@@ -204,6 +204,7 @@ const UserSchema = new Schema({
   idType: { type: String },
 
   creditPoints: { type: Number, default: 35 },
+  newYearGift2027: { awardedAt: Date, reference: String, emailStatus: { type: String, enum: ["pending", "sent", "failed"], default: undefined }, emailError: String },
 
   completedArticles: [{
     type: mongoose.Schema.Types.ObjectId,
