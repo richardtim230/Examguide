@@ -204,7 +204,14 @@ const UserSchema = new Schema({
   idType: { type: String },
 
   creditPoints: { type: Number, default: 35 },
-  newYearGift2027: { awardedAt: Date, reference: String, emailStatus: { type: String, enum: ["pending", "sent", "failed"], default: undefined }, emailError: String },
+
+  // One-time New Year 2027 campaign award and email delivery tracking.
+  newYearGift2027: {
+    awardedAt: { type: Date, default: undefined },
+    reference: { type: String, default: '' },
+    emailStatus: { type: String, enum: ['pending', 'sent', 'failed'], default: undefined },
+    emailError: { type: String, default: '' }
+  },
 
   completedArticles: [{
     type: mongoose.Schema.Types.ObjectId,
