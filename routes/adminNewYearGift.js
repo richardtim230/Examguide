@@ -18,7 +18,7 @@ const emailHtml = (name, balance) => `<!doctype html><html><body style="margin:0
 
 router.get('/preview', async (_req, res) => {
   try {
-    const eligible = await User.countDocuments({ verified: true, 'newYearGift2027.awardedAt': { $exists: false } });
+    const eligible = await User.countDocuments({ 'meta.accountVerification.activation.activated': true, 'meta.accountVerification.activation.paymentStatus': 'paid', 'newYearGift2027.awardedAt': { $exists: false } });
     const awarded = await User.countDocuments({ 'newYearGift2027.awardedAt': { $exists: true } });
     const emailPending = await User.countDocuments({ 'newYearGift2027.awardedAt': { $exists: true }, 'newYearGift2027.emailStatus': { $in: ['pending', 'failed'] } });
     res.json({ success: true, campaign: CAMPAIGN, giftPoints: GIFT_POINTS, eligible, awarded, totalPoints: eligible * GIFT_POINTS, emailPending });
@@ -33,13 +33,13 @@ router.post('/run', async (req, res) => {
   try {
     // Atomic per-user award prevents duplicate credits, including concurrent campaign requests.
     while (true) {
-      const candidates = await User.find({ verified: true, 'newYearGift2027.awardedAt': { $exists: false } })
+      const candidates = await User.find({ 'meta.accountVerification.activation.activated': true, 'meta.accountVerification.activation.paymentStatus': 'paid', 'newYearGift2027.awardedAt': { $exists: false } })
         .select('_id fullname username email creditPoints').limit(batchSize).lean();
       if (!candidates.length) break;
       for (const user of candidates) {
         const reference = `${CAMPAIGN}-${user._id}`;
         const result = await User.updateOne(
-          { _id: user._id, verified: true, 'newYearGift2027.awardedAt': { $exists: false } },
+          { _id: user._id, 'meta.accountVerification.activation.activated': true, 'meta.accountVerification.activation.paymentStatus': 'paid', 'newYearGift2027.awardedAt': { $exists: false } },
           { $inc: { creditPoints: GIFT_POINTS }, $set: { 'newYearGift2027.awardedAt': new Date(), 'newYearGift2027.reference': reference, 'newYearGift2027.emailStatus': 'pending' } }
         );
         if (!result.modifiedCount) continue;
