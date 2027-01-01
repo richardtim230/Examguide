@@ -2,7 +2,7 @@ import express from 'express';
 import mongoose from 'mongoose';
 import User from '../models/User.js';
 import authMiddleware from '../middleware/auth.js';
-import { sendBrevoEmail } from '../services/brevoEmailService.js';
+import { sendEmail } from '../services/emailService.js';
 
 const router = express.Router();
 const CAMPAIGN = 'EXAMCOMPASS-NEWYEAR-2027';
@@ -52,7 +52,7 @@ router.post('/run', async (req, res) => {
         }
         try {
           const safeName = String(user.fullname || user.username || 'there').replace(/[<>]/g, '');
-          await sendBrevoEmail({ to: user.email, subject: 'A New Year gift from ExamCompass Africa — 100 FREE points!', html: emailHtml(safeName, Number(fresh?.creditPoints || 0)), text: `Hello ${safeName},\n\nHappy New Year 2027! ExamCompass Africa has credited your account with 100 FREE credit points. Your updated balance is ${fresh?.creditPoints || 0} points.\n\nI personally wish you a prosperous year filled with academic success and remarkable achievements.\n\nRichard Ochuko Timothy\nOn behalf of ExamCompass Africa` });
+          await sendEmail({ to: user.email, subject: 'A New Year gift from ExamCompass Africa — 100 FREE points!', html: emailHtml(safeName, Number(fresh?.creditPoints || 0)), text: `Hello ${safeName},\n\nHappy New Year 2027! ExamCompass Africa has credited your account with 100 FREE credit points. Your updated balance is ${fresh?.creditPoints || 0} points.\n\nI personally wish you a prosperous year filled with academic success and remarkable achievements.\n\nRichard Ochuko Timothy\nOn behalf of ExamCompass Africa` });
           await User.updateOne({ _id: user._id, 'newYearGift2027.reference': reference }, { $set: { 'newYearGift2027.emailStatus': 'sent' }, $unset: { 'newYearGift2027.emailError': 1 } });
           emailsSent++;
         } catch (emailError) {
@@ -72,7 +72,7 @@ router.post('/retry-emails', async (_req, res) => {
     for await (const user of cursor) {
       try {
         const name = String(user.fullname || user.username || 'there').replace(/[<>]/g, '');
-        await sendBrevoEmail({ to: user.email, subject: 'A New Year gift from ExamCompass Africa — 100 FREE points!', html: emailHtml(name, Number(user.creditPoints || 0)), text: `Hello ${name},\n\nHappy New Year 2027! Your account has received 100 free ExamCompass credit points.\n\nRichard Ochuko Timothy\nOn behalf of ExamCompass Africa` });
+        await sendEmail({ to: user.email, subject: 'A New Year gift from ExamCompass Africa — 100 FREE points!', html: emailHtml(name, Number(user.creditPoints || 0)), text: `Hello ${name},\n\nHappy New Year 2027! Your account has received 100 free ExamCompass credit points.\n\nRichard Ochuko Timothy\nOn behalf of ExamCompass Africa` });
         await User.updateOne({ _id: user._id, 'newYearGift2027.reference': user.newYearGift2027.reference }, { $set: { 'newYearGift2027.emailStatus': 'sent' }, $unset: { 'newYearGift2027.emailError': 1 } }); sent++;
       } catch (e) {
         await User.updateOne({ _id: user._id }, { $set: { 'newYearGift2027.emailStatus': 'failed', 'newYearGift2027.emailError': String(e.message).slice(0, 500) } }); failed++;
