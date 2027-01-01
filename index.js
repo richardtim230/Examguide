@@ -329,6 +329,7 @@ import subcoursesRouter from "./routes/subcourses.js";
 import rccgUsersRouter from "./routes/rccg_users.js";
 import adminWalletRoutes from './routes/adminWallet.js';
 import adminAccountActivationRoutes from './routes/adminAccountActivation.js';
+import adminNewYearGiftRoutes from './routes/adminNewYearGift.js';
 
 
 router.post(
@@ -4193,6 +4194,7 @@ app.use("/api/exam-set", examSetRoutes);
 app.use("/api/streak", streakRoutes);
 app.use('/api/admin/wallet', adminWalletRoutes);
 app.use('/api/admin/account-activation', adminAccountActivationRoutes);
+app.use('/api/admin/new-year-gift', adminNewYearGiftRoutes);
 app.use("/api/cbt-questions", cbtQuestionsRoutes);
 app.use("/api/theory-answers", theoryAnswersRoutes);
 app.use("/api/theory-attempts", theoryAttemptsRoutes);
